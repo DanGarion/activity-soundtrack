@@ -16,6 +16,11 @@ listens on one of:
 - your own [Maloja](https://github.com/krateng/maloja) server
 - [teal.fm](https://teal.fm)
 
+**Using Last.fm?** It isn't supported directly, because its API keys now need a paid
+Pro subscription. Instead, ListenBrainz can
+[import your Last.fm listens](https://listenbrainz.org/add-data/) for free. Listens
+that take more than a day to arrive there will be missed.
+
 Run it with Docker, or [directly on Debian](#install-on-debian-without-docker). Use
 only one at a time: two copies would interfere with each other's logins.
 
