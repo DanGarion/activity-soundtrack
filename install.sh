@@ -7,7 +7,6 @@ cd "$(dirname "$0")"
 name=strava-soundtrack
 venv=/opt/$name/venv
 python=/usr/bin/python3
-garminconnect=garminconnect==0.3.23
 
 [ "$(id -u)" = 0 ] || { echo "Run this as root." >&2; exit 1; }
 /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
@@ -26,7 +25,7 @@ if [ "${garmin:-}" = yes ]; then
     echo "Installing Garmin support..."
     # Rebuilt each time, so it survives Debian moving to a newer Python.
     /usr/bin/python3 -m venv --clear "$venv"
-    "$venv/bin/pip" install --quiet --disable-pip-version-check "$garminconnect"
+    "$venv/bin/pip" install --quiet --disable-pip-version-check -r requirements-garmin.txt
     python=$venv/bin/python
 fi
 

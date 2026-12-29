@@ -34,6 +34,32 @@ Logs: `journalctl -u strava-soundtrack -f`
 
 After changing the config: `systemctl restart strava-soundtrack`
 
+## Docker instead
+
+Use this in place of `install.sh`, not alongside it: two copies would interfere
+with each other's logins. Garmin support is included in the image.
+
+    mkdir -m 700 config data
+    cp config.example.toml config/config.toml    # then fill it in
+    docker compose build
+    docker compose run --rm strava-soundtrack auth
+    docker compose run --rm strava-soundtrack garmin-auth    # optional
+    docker compose run --rm strava-soundtrack process --dry-run
+    docker compose up -d
+
+If your user isn't 1000:1000, first put its ids in a `.env` file, for example
+`PUID=1001` and `PGID=1001`. Logs: `docker compose logs -f`. After changing the
+config: `docker compose restart`. To update: `git pull`, then
+`docker compose up -d --build`.
+
+To move an existing install over, keeping its config and logins:
+
+    sudo systemctl disable --now strava-soundtrack
+    sudo cp -r /etc/strava-soundtrack config
+    sudo cp -r /var/lib/strava-soundtrack data
+    sudo chown -R "$(id -u):$(id -g)" config data
+    docker compose up -d --build
+
 ## Garmin Connect notes (optional)
 
 Garmin has no official way to write notes, so this uses the unofficial

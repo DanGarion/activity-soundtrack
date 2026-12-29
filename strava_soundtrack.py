@@ -848,6 +848,9 @@ def main(argv=None):
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(message)s",
     )
+    if not args.verbose:
+        # It logs long tracebacks for errors that are reported here in one line.
+        logging.getLogger("garminconnect").setLevel(logging.CRITICAL)
     drop_root()
     try:
         args.func(load_config(args.config), args.state_dir, args)

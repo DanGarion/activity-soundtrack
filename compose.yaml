@@ -1,0 +1,23 @@
+services:
+  strava-soundtrack:
+    build: .
+    image: strava-soundtrack
+    container_name: strava-soundtrack
+    restart: unless-stopped
+    init: true
+    # The user that owns ./config and ./data on the host. Set PUID and PGID in a
+    # .env file if yours isn't 1000 (see: id -u, id -g).
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ./config:/etc/strava-soundtrack:ro
+      - ./data:/var/lib/strava-soundtrack
+      # Only if your Maloja server uses a private certificate that this host trusts:
+      # - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      options:
+        max-size: 1m
+        max-file: "3"
