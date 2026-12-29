@@ -27,12 +27,15 @@ subscription for API access since June 2026.
 
 ## Install with Docker
 
-1. As root, make a folder for the config and logins, using
-   [config.example.toml](config.example.toml) as the starting point:
+The image is `ghcr.io/dangarion/strava-soundtrack`, for 64-bit Intel and AMD
+machines.
+
+1. As root, make a folder for the config and logins, starting from
+   [config.example.toml](config.example.toml):
 
        mkdir -p /opt/strava-soundtrack-docker/config /opt/strava-soundtrack-docker/data
        cd /opt/strava-soundtrack-docker
-       cp /path/to/config.example.toml config/config.toml
+       curl -fsSL -o config/config.toml https://raw.githubusercontent.com/DanGarion/strava-soundtrack/main/config.example.toml
        chown -R 1000:1000 . && chmod 700 config data
 
 2. Fill in `config/config.toml`: your Strava client ID and secret, and one source
@@ -55,14 +58,12 @@ subscription for API access since June 2026.
 
    Drop `--dry-run` to add them.
 
-If the image is private, the Docker host must log in to `ghcr.io` with a token that
-has `read:packages`. If your Maloja server uses a private certificate, uncomment
-the line for it in `compose.yaml`.
+If your Maloja server uses a private certificate, uncomment the line for it in
+`compose.yaml`.
 
 - **Logs:** `docker logs -f strava-soundtrack`
 - **After changing the config:** `docker restart strava-soundtrack`
-- **Updates:** GitHub publishes a new `latest` image when code reaches `main`. Pull
-  it and redeploy.
+- **Updates:** pull the new `latest` image and redeploy.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep
   it private.
 
@@ -110,8 +111,10 @@ Garmin fails, Strava is unaffected and Garmin is retried for 24 hours.
 
 ## Install on Debian without Docker
 
-Needs Debian 12 or newer, or Debian 13 for Garmin. Run these as root, in a clone of
-this repository:
+Needs Debian 12 or newer, or Debian 13 for Garmin. As root:
+
+    git clone https://github.com/DanGarion/strava-soundtrack.git
+    cd strava-soundtrack
 
 1. `./install.sh`. For Garmin, run `apt install python3-venv` first, then
    `./install.sh --garmin`.
@@ -147,6 +150,8 @@ This deletes the config and logins too:
 
 The program is one file, `strava_soundtrack.py`, and needs only Python 3.11+, plus
 `garminconnect` for Garmin.
+
+GitHub runs the tests and publishes a new image when code reaches `main`.
 
     python3 -m unittest -v
     docker build -t ghcr.io/dangarion/strava-soundtrack .
