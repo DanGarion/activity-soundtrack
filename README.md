@@ -155,3 +155,7 @@ GitHub runs the tests and publishes a new image when code reaches `main`.
 
     python3 -m unittest -v
     docker build -t ghcr.io/dangarion/strava-soundtrack .
+
+## License
+
+[MIT](LICENSE)
