@@ -25,7 +25,7 @@ handle = ""
 
 [garmin]
 # Also add the songs to the notes of the same activity on Garmin Connect.
-# First run "./install.sh --garmin" and "strava-soundtrack garmin-auth".
+# Needs a one-time "garmin-auth" first; see the README.
 # enabled = false
 
 [service]
