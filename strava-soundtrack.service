@@ -1,0 +1,32 @@
+[Unit]
+Description=Add ListenBrainz songs to Strava activities
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=strava-soundtrack
+Group=strava-soundtrack
+ExecStart=/usr/local/bin/strava-soundtrack run
+Restart=on-failure
+RestartSec=60
+StateDirectory=strava-soundtrack
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+# Settings left commented out show their defaults.
+
+[strava]
+# From https://www.strava.com/settings/api
+client_id = ""
+client_secret = ""
+# Strava plans to move its API to a new address in 2027. When it does, change this:
+# api_base = "https://www.strava.com/api/v3"
+
+[listenbrainz]
+username = ""
+# Optional; listens are public. From https://listenbrainz.org/settings/
+# token = ""
+
+[service]
+# How often to look for new activities.
+# poll_minutes = 5
+# How long to wait after an activity ends before adding songs.
+# settle_minutes = 10
+# Listens can arrive late, so the list is refreshed this often, for this long.
+# recheck_minutes = 30
+# recheck_hours = 24
+# How old an activity may be when it is uploaded and still be noticed.
+# lookback_days = 7
+# Empty means every sport. Example: ["Run", "TrailRun", "Ride"]
+# sport_types = []
+
+[format]
+# header = "🎵 Songs from this activity:"
+# line = "{n}. {artist} – {title}"
+# 0 means no limit.
+# max_songs = 100

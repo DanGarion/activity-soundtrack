@@ -1,0 +1,554 @@
+#!/usr/bin/env python3
+"""Add the songs you played (from ListenBrainz) to your Strava activity descriptions.
+
+Standard library only. Needs Python 3.11+ (Debian 12 "bookworm" or newer).
+"""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import logging
+import os
+import pwd
+import secrets
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+USER_AGENT = "strava-soundtrack/1.0"
+SERVICE_USER = "strava-soundtrack"
+REDIRECT_URI = "http://localhost/exchange_token"
+REQUIRED_SCOPES = {"activity:read_all", "activity:write"}
+
+# A song already playing when the activity starts counts if this much of it was left.
+MIN_OVERLAP = 15
+# How far before the activity to look for such a song.
+CARRY_OVER = 3600
+# The same track logged twice within this many seconds is a double submission
+# (e.g. two scrobblers running), not a repeat play.
+DUPLICATE_GAP = 30
+LISTENS_PER_PAGE = 100
+
+DEFAULTS = {
+    "strava": {
+        "client_id": "",
+        "client_secret": "",
+        "api_base": "https://www.strava.com/api/v3",
+        "oauth_base": "https://www.strava.com/oauth",
+    },
+    "listenbrainz": {
+        "username": "",
+        "token": "",
+        "api_base": "https://api.listenbrainz.org",
+    },
+    "service": {
+        "poll_minutes": 5,
+        "settle_minutes": 10,
+        "recheck_minutes": 30,
+        "recheck_hours": 24,
+        "lookback_days": 7,
+        "sport_types": [],
+    },
+    "format": {
+        "header": "🎵 Songs from this activity:",
+        "line": "{n}. {artist} – {title}",
+        "max_songs": 100,
+    },
+}
+
+log = logging.getLogger("strava-soundtrack")
+
+
+class ConfigError(Exception):
+    pass
+
+
+class ApiError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class AuthError(ApiError):
+    """Strava credentials are missing or no longer accepted."""
+
+
+class RateLimited(ApiError):
+    pass
+
+
+# --- configuration and state -------------------------------------------------
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as f:
+            user = tomllib.load(f)
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e.strerror}") from e
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: {e}") from e
+
+    config = {section: dict(values) for section, values in DEFAULTS.items()}
+    for section, values in user.items():
+        if section not in config or not isinstance(values, dict):
+            raise ConfigError(f"{path}: unknown section [{section}]")
+        for key, value in values.items():
+            if key not in config[section]:
+                raise ConfigError(f"{path}: unknown setting '{key}' in [{section}]")
+            want = type(DEFAULTS[section][key])
+            if key == "client_id":
+                value = str(value)
+            elif want is int and type(value) is float:
+                pass  # fractional minutes and hours are fine
+            elif type(value) is not want:
+                raise ConfigError(f"{path}: '{key}' should be a {want.__name__}")
+            config[section][key] = value
+
+    for section, key in (
+        ("strava", "client_id"),
+        ("strava", "client_secret"),
+        ("listenbrainz", "username"),
+        ("format", "header"),
+    ):
+        if not config[section][key]:
+            raise ConfigError(f"{path}: set '{key}' in [{section}]")
+    if config["service"]["poll_minutes"] < 1:
+        raise ConfigError(f"{path}: poll_minutes must be at least 1")
+    try:
+        config["format"]["line"].format(n=1, artist="a", title="t")
+    except (KeyError, ValueError, IndexError) as e:
+        raise ConfigError(f"{path}: 'line' may only use {{n}}, {{artist}} and {{title}}") from e
+    return config
+
+
+class State:
+    """Tokens and per-activity progress, in one JSON file."""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / "state.json"
+        self.data = {"tokens": None, "since": None, "activities": {}}
+        if self.path.exists():
+            self.data.update(json.loads(self.path.read_text()))
+
+    def save(self):
+        tmp = self.path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.data, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+
+@contextlib.contextmanager
+def locked_state(directory):
+    """Load the state while holding a lock, so the service and CLI can't collide."""
+    with open(Path(directory) / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield State(directory)
+
+
+# --- HTTP --------------------------------------------------------------------
+
+
+def http_json(method, url, *, query=None, form=None, headers=None):
+    host = urllib.parse.urlsplit(url).netloc
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        body = e.read(500).decode("utf-8", "replace").strip()
+        message = f"{host} answered HTTP {e.code}: {body}"
+        raise (RateLimited if e.code == 429 else ApiError)(message, e.code) from e
+    except (OSError, ValueError) as e:  # network trouble, timeouts, invalid JSON
+        raise ApiError(f"request to {host} failed: {e}") from e
+
+
+class Strava:
+    def __init__(self, config, state):
+        self.config = config["strava"]
+        self.state = state
+
+    def _token_request(self, **params):
+        tokens = http_json(
+            "POST",
+            self.config["oauth_base"] + "/token",
+            form={
+                "client_id": self.config["client_id"],
+                "client_secret": self.config["client_secret"],
+                **params,
+            },
+        )
+        # Strava can rotate the refresh token, so save it before doing anything else.
+        self.state.data["tokens"] = {
+            k: tokens[k] for k in ("access_token", "refresh_token", "expires_at")
+        }
+        self.state.save()
+
+    def exchange_code(self, code):
+        self._token_request(code=code, grant_type="authorization_code")
+
+    def _refresh(self):
+        tokens = self.state.data["tokens"]
+        try:
+            self._token_request(
+                grant_type="refresh_token", refresh_token=tokens["refresh_token"]
+            )
+        except ApiError as e:
+            if e.status in (400, 401):
+                raise AuthError(
+                    f"Strava rejected the saved login; run 'strava-soundtrack auth' again ({e})"
+                ) from e
+            raise
+
+    def _call(self, method, path, **kwargs):
+        if not self.state.data["tokens"]:
+            raise AuthError("not connected to Strava yet; run 'strava-soundtrack auth'")
+        if self.state.data["tokens"]["expires_at"] < time.time() + 300:
+            self._refresh()
+        for retry in (True, False):
+            token = self.state.data["tokens"]["access_token"]
+            try:
+                return http_json(
+                    method,
+                    self.config["api_base"] + path,
+                    headers={"Authorization": f"Bearer {token}"},
+                    **kwargs,
+                )
+            except ApiError as e:
+                if e.status != 401:
+                    raise
+                if not retry:
+                    raise AuthError(str(e), 401) from e
+                self._refresh()
+
+    def activities(self, after, per_page=200):
+        return self._call(
+            "GET", "/athlete/activities", query={"after": int(after), "per_page": per_page}
+        )
+
+    def latest_activity(self):
+        found = self._call("GET", "/athlete/activities", query={"per_page": 1})
+        return found[0] if found else None
+
+    def activity(self, activity_id):
+        return self._call("GET", f"/activities/{activity_id}")
+
+    def set_description(self, activity_id, description):
+        self._call("PUT", f"/activities/{activity_id}", form={"description": description})
+
+
+# --- songs -------------------------------------------------------------------
+
+
+def fetch_listens(config, start, end):
+    """Listens from CARRY_OVER before `start` up to `end`, oldest first."""
+    lb = config["listenbrainz"]
+    url = f"{lb['api_base']}/1/user/{urllib.parse.quote(lb['username'], safe='')}/listens"
+    headers = {"Authorization": f"Token {lb['token']}"} if lb["token"] else {}
+    listens = []
+    # min_ts and max_ts can't be combined, so page backwards from the end.
+    # Results are newest first and max_ts is exclusive.
+    max_ts = end
+    while True:
+        page = http_json(
+            "GET", url, query={"max_ts": max_ts, "count": LISTENS_PER_PAGE}, headers=headers
+        )["payload"]["listens"]
+        listens += [l for l in page if l["listened_at"] >= start - CARRY_OVER]
+        if len(page) < LISTENS_PER_PAGE or page[-1]["listened_at"] < start - CARRY_OVER:
+            break
+        max_ts = page[-1]["listened_at"]
+    return sorted(listens, key=lambda l: l["listened_at"])
+
+
+def play_seconds(listen):
+    """How long the track played, or 0 if ListenBrainz wasn't told."""
+    info = listen["track_metadata"].get("additional_info") or {}
+    for key, scale in (
+        ("duration_played", 1),
+        ("duration_played_ms", 1000),
+        ("duration_ms", 1000),
+        ("duration", 1),
+    ):
+        try:
+            seconds = float(info.get(key) or 0) / scale
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return seconds
+    return 0
+
+
+def songs_during(listens, start, end):
+    """(artist, title) for each listen (sorted oldest first) heard in [start, end)."""
+    unique, last_seen = [], {}
+    for listen in listens:
+        meta = listen["track_metadata"]
+        song = (" ".join(meta["artist_name"].split()), " ".join(meta["track_name"].split()))
+        key = (song[0].casefold(), song[1].casefold())
+        at = listen["listened_at"]
+        if key in last_seen and at - last_seen[key] < DUPLICATE_GAP:
+            continue
+        last_seen[key] = at
+        unique.append((at, play_seconds(listen), song))
+
+    songs = []
+    for i, (at, seconds, song) in enumerate(unique):
+        if at >= end:
+            break
+        if at < start:
+            # Still playing at the start? It stopped when the next song began.
+            stopped = at + seconds
+            if i + 1 < len(unique):
+                stopped = min(stopped, unique[i + 1][0])
+            if stopped - start < MIN_OVERLAP:
+                continue
+        songs.append(song)
+    return songs
+
+
+def build_block(config, songs):
+    fmt = config["format"]
+    limit = fmt["max_songs"] if fmt["max_songs"] > 0 else len(songs)
+    lines = [fmt["header"]]
+    lines += [
+        fmt["line"].format(n=n, artist=artist, title=title)
+        for n, (artist, title) in enumerate(songs[:limit], 1)
+    ]
+    if len(songs) > limit:
+        lines.append(f"…and {len(songs) - limit} more")
+    return "\n".join(lines)
+
+
+def merge_description(description, old_block, new_block, header):
+    """The new description, or None if this activity should be left alone."""
+    description = (description or "").replace("\r\n", "\n")
+    if old_block:
+        # If you edited or removed the list on Strava, your version wins.
+        if old_block not in description:
+            return None
+        return description.replace(old_block, new_block, 1)
+    if header in description:
+        return None
+    return f"{description.rstrip()}\n\n{new_block}" if description.strip() else new_block
+
+
+# --- processing --------------------------------------------------------------
+
+
+def activity_window(activity):
+    start = int(datetime.fromisoformat(activity["start_date"]).timestamp())
+    return start, start + int(activity["elapsed_time"])
+
+
+def activity_block(config, activity):
+    start, end = activity_window(activity)
+    songs = songs_during(fetch_listens(config, start, end), start, end)
+    return len(songs), build_block(config, songs) if songs else None
+
+
+def update_activity(config, strava, activity, entry):
+    """Bring one activity's song list up to date, recording progress in `entry`."""
+    label = f"activity {activity['id']}"
+    count, block = activity_block(config, activity)
+    if not block or block == entry.get("block"):
+        log.debug("%s: nothing new", label)
+        return False
+    current = strava.activity(activity["id"]).get("description")
+    merged = merge_description(current, entry.get("block"), block, config["format"]["header"])
+    if merged is None:
+        log.info("%s: song list already present or edited by hand, leaving it alone", label)
+        entry["done"] = True
+        return False
+    strava.set_description(activity["id"], merged)
+    entry["block"] = block
+    log.info("%s: description updated with %d song(s)", label, count)
+    return True
+
+
+def poll(config, state, now=None):
+    now = now or time.time()
+    svc = config["service"]
+    strava = Strava(config, state)
+    if state.data["since"] is None:
+        state.data["since"] = int(now)
+        state.save()
+    entries = state.data["activities"]
+
+    # Never touch activities from before the service was set up.
+    after = max(state.data["since"], now - svc["lookback_days"] * 86400)
+    for activity in strava.activities(after):
+        if svc["sport_types"] and activity.get("sport_type") not in svc["sport_types"]:
+            continue
+        start, end = activity_window(activity)
+        if now < end + svc["settle_minutes"] * 60:
+            continue
+        entry = entries.setdefault(
+            str(activity["id"]), {"start": start, "first_seen": int(now), "next_check": 0}
+        )
+        if entry.get("done") or now < entry["next_check"]:
+            continue
+        try:
+            update_activity(config, strava, activity, entry)
+        except (RateLimited, AuthError):
+            raise
+        except ApiError as e:
+            log.warning("activity %s: %s; will retry", activity["id"], e)
+            continue
+        # Phones often submit listens late, so keep checking for a while.
+        entry["next_check"] = int(now + svc["recheck_minutes"] * 60)
+        if now >= entry["first_seen"] + svc["recheck_hours"] * 3600:
+            entry["done"] = True
+            if not entry.get("block"):
+                log.info("activity %s: no songs found, giving up", activity["id"])
+        state.save()
+
+    keep_after = now - (svc["lookback_days"] + 30) * 86400
+    for key in [k for k, e in entries.items() if e["start"] < keep_after]:
+        del entries[key]
+    state.save()
+
+
+# --- commands ----------------------------------------------------------------
+
+
+def cmd_run(config, state_dir, args):
+    interval = config["service"]["poll_minutes"] * 60
+    log.info("watching Strava every %g minutes", config["service"]["poll_minutes"])
+    while True:
+        delay = interval
+        try:
+            with locked_state(state_dir) as state:
+                poll(config, state)
+        except RateLimited as e:
+            # Strava's short-term limit resets every 15 minutes.
+            delay = max(interval, 15 * 60)
+            log.warning("rate limited, pausing for %g minutes: %s", delay / 60, e)
+        except ApiError as e:
+            log.error("%s", e)
+        except Exception:
+            log.exception("unexpected error; will retry")
+        time.sleep(delay)
+
+
+def cmd_auth(config, state_dir, args):
+    nonce = secrets.token_urlsafe(16)
+    query = urllib.parse.urlencode(
+        {
+            "client_id": config["strava"]["client_id"],
+            "redirect_uri": REDIRECT_URI,
+            "response_type": "code",
+            "approval_prompt": "force",
+            "scope": ",".join(sorted(REQUIRED_SCOPES)),
+            "state": nonce,
+        }
+    )
+    print("1. Open this address in a browser on any computer and click Authorize:\n")
+    print(f"   {config['strava']['oauth_base']}/authorize?{query}\n")
+    print("2. The browser then lands on a http://localhost/... page that fails to load.")
+    print("   That is expected. Copy the full address from the address bar.\n")
+    pasted = input("Paste it here: ").strip()
+    answer = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(pasted).query).items()}
+    if "error" in answer:
+        raise ApiError(f"Strava reported: {answer['error']}")
+    if "code" not in answer or answer.get("state") != nonce:
+        raise ApiError("that address isn't the answer to this login; please run auth again")
+    missing = REQUIRED_SCOPES - set(answer.get("scope", "").replace(" ", ",").split(","))
+    if missing:
+        raise ApiError(
+            f"permission not granted: {', '.join(sorted(missing))}; "
+            "run auth again and leave every box ticked"
+        )
+    with locked_state(state_dir) as state:
+        Strava(config, state).exchange_code(answer["code"])
+        if state.data["since"] is None:
+            state.data["since"] = int(time.time())
+            state.save()
+    print("\nConnected to Strava.")
+
+
+def cmd_process(config, state_dir, args):
+    with locked_state(state_dir) as state:
+        strava = Strava(config, state)
+        activity = strava.activity(args.id) if args.id else strava.latest_activity()
+        if not activity:
+            print("No activities found.")
+            return
+        print(f"{activity['name']} ({activity['start_date']}, id {activity['id']})\n")
+        if args.dry_run:
+            print(activity_block(config, activity)[1] or "No songs found.")
+            print("\nDry run: nothing was changed on Strava.")
+            return
+        key = str(activity["id"])
+        now = int(time.time())
+        entry = state.data["activities"].get(key) or {
+            "start": activity_window(activity)[0],
+            "first_seen": now,
+            "next_check": 0,
+        }
+        changed = update_activity(config, strava, activity, entry)
+        state.data["activities"][key] = entry
+        state.save()
+        print("Description updated." if changed else "No change made.")
+
+
+def drop_root():
+    """Run as the service user when started by root, so file ownership stays right."""
+    if os.geteuid() != 0:
+        return
+    try:
+        user = pwd.getpwnam(SERVICE_USER)
+    except KeyError:
+        return
+    os.initgroups(user.pw_name, user.pw_gid)
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="strava-soundtrack", description=__doc__.split("\n")[0])
+    parser.add_argument("--config", default="/etc/strava-soundtrack/config.toml")
+    parser.add_argument("--state-dir", default="/var/lib/strava-soundtrack")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("auth", help="connect to Strava (once)").set_defaults(func=cmd_auth)
+    commands.add_parser("run", help="run the service loop").set_defaults(func=cmd_run)
+    process = commands.add_parser("process", help="handle one activity now")
+    process.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
+    process.add_argument("--dry-run", action="store_true", help="show the songs, change nothing")
+    process.set_defaults(func=cmd_process)
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(message)s",
+    )
+    drop_root()
+    try:
+        args.func(load_config(args.config), args.state_dir, args)
+    except (ConfigError, ApiError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
