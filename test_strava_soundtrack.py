@@ -1,4 +1,4 @@
-"""End-to-end tests against a local stand-in for Strava, ListenBrainz and Maloja."""
+"""End-to-end tests against a local stand-in for Strava and the listen sources."""
 
 import contextlib
 import io
@@ -24,6 +24,15 @@ def listen(at, title, artist="Artist", **info):
         "listened_at": at,
         "track_metadata": {"artist_name": artist, "track_name": title, "additional_info": info},
     }
+
+
+def tid(at):
+    """An AT Protocol record key made at this time."""
+    number, key = at * 1_000_000 << 10, ""
+    for _ in range(13):
+        number, digit = divmod(number, 32)
+        key = "234567abcdefghijklmnopqrstuvwxyz"[digit] + key
+    return key
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -66,6 +75,22 @@ class Fake(BaseHTTPRequestHandler):
                            for k in ("from", "until"))
             rows = [s for s in srv.scrobbles if first <= s["time"] < last + 86400]
             return self.reply({"status": "ok", "list": rows[::-1]})
+
+        if url.path == "/xrpc/com.atproto.identity.resolveHandle":
+            assert query["handle"] == "me.example"
+            return self.reply({"did": "did:plc:me"})
+        if url.path == "/did:plc:me":
+            return self.reply({"service": [{
+                "id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": f"http://127.0.0.1:{srv.server_port}"}]})
+        if url.path == "/xrpc/com.atproto.repo.listRecords":
+            assert query["repo"] == "did:plc:me"
+            plays = srv.plays.get(query["collection"], {})
+            keys = sorted((k for k in plays if k < query.get("cursor", "~")), reverse=True)[:100]
+            return self.reply({
+                "records": [{"uri": f"at://did:plc:me/{query['collection']}/{k}",
+                             "value": plays[k]} for k in keys],
+                **({"cursor": keys[-1]} if keys else {})})
 
         if self.headers.get("Authorization") != f"Bearer {srv.access}":
             return self.reply({"message": "Authorization Error"}, 401)
@@ -226,6 +251,40 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(
                 self.description(), f"{HEADER}\n1. A, B – Carried\n2. A, B – One\n3. A, B – Two")
 
+    def test_tealfm(self):
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        self.config_path.write_text(
+            self.config_path.read_text().replace('"me"', '""')
+            + f'[tealfm]\nhandle = "@me.example"\nresolver = "{base}"\nplc_directory = "{base}"\n')
+        self.config = app.load_config(self.config_path)
+
+        def iso(at):
+            return datetime.fromtimestamp(at, timezone.utc).isoformat().replace("+00:00", "Z")
+
+        def play(at, title, **extra):
+            return {"trackName": title, "artists": [{"artistName": "A"}, {"artistName": "B"}],
+                    "playedTime": iso(at), **extra}
+
+        new = {tid(START - 9000 - i * 1800): play(START - 9000 - i * 1800, "Old")
+               for i in range(1000)}
+        new |= {tid(START - 60): play(START - 60, "Carried", duration=200),
+                tid(START + 200): play(START + 200, "One"),
+                tid(END + 5000): play(START + 900, "Submitted late"),
+                tid(END): play(END, "After"),
+                tid(START + 50): {"artists": []}}
+        # Newer, irrelevant plays push the wanted ones past the first page.
+        new |= {tid(END + 9000 + i): play(END + 9000 + i, "Later") for i in range(150)}
+        old = {tid(START + 200): play(START + 200, "One"),
+               tid(START + 400): {"trackName": "Two", "artistNames": ["C"],
+                                  "playedTime": str(START + 400)}}
+        self.srv.plays = {"fm.teal.feed.play": new, "fm.teal.alpha.feed.play": old}
+        self.poll()
+        self.assertEqual(self.description(), "\n".join([
+            HEADER, "1. A, B – Carried", "2. A, B – One", "3. C – Two", "4. A, B – Submitted late"]))
+        # Stopped paging soon after passing the activity: 3 pages, not 12.
+        listed = [c for c in self.srv.calls if "listRecords" in c[1]]
+        self.assertEqual(len(listed), 5)
+
     def cli(self, *args):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(app, "drop_root"):
@@ -265,6 +324,13 @@ class Songs(unittest.TestCase):
         # Skipped before the activity began.
         self.assertEqual(self.titles(listen(START - 60, "A", duration=900),
                                      listen(START - 30, "B", duration=900)), ["B"])
+
+    def test_teal_times(self):
+        for value in (START, str(START), START * 1000, "2027-01-15T08:00:00Z",
+                      "2027-01-15T08:00:00.123456789", "2027-01-15T10:00:00+02:00", None, "junk"):
+            self.assertEqual(app.parse_teal({"trackName": "T", "playedTime": value}, START).at, START)
+        self.assertEqual(app.tid_time(tid(START)), START)
+        self.assertIsNone(app.tid_time("not-a-tid"))
 
     def test_double_scrobbles_merge_but_repeats_stay(self):
         self.assertEqual(self.titles(listen(START, "A"), listen(START + 3, "a"),

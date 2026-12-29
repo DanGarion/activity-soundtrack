@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the songs you played (from ListenBrainz or Maloja) to your Strava activity descriptions.
+"""Add the songs you played (from ListenBrainz, Maloja or teal.fm) to your Strava activity descriptions.
 
 Standard library only. Needs Python 3.11+ (Debian 12 "bookworm" or newer).
 """
@@ -35,6 +35,8 @@ CARRY_OVER = 3600
 # (e.g. two scrobblers running), not a repeat play.
 DUPLICATE_GAP = 30
 LISTENS_PER_PAGE = 100
+# teal.fm's record types: current, then the one used until mid-2026.
+TEAL_COLLECTIONS = ("fm.teal.feed.play", "fm.teal.alpha.feed.play")
 
 DEFAULTS = {
     "strava": {
@@ -50,6 +52,11 @@ DEFAULTS = {
     },
     "maloja": {
         "url": "",
+    },
+    "tealfm": {
+        "handle": "",
+        "resolver": "https://public.api.bsky.app",
+        "plc_directory": "https://plc.directory",
     },
     "service": {
         "poll_minutes": 5,
@@ -122,10 +129,9 @@ def load_config(path):
     ):
         if not config[section][key]:
             raise ConfigError(f"{path}: set '{key}' in [{section}]")
-    if bool(config["listenbrainz"]["username"]) == bool(config["maloja"]["url"]):
-        raise ConfigError(
-            f"{path}: set either 'username' in [listenbrainz] or 'url' in [maloja], not both"
-        )
+    if sum(bool(config[section][key]) for section, key, _ in SOURCES) != 1:
+        choices = ", ".join(f"'{key}' in [{section}]" for section, key, _ in SOURCES)
+        raise ConfigError(f"{path}: set exactly one of: {choices}")
     if config["service"]["poll_minutes"] < 1:
         raise ConfigError(f"{path}: poll_minutes must be at least 1")
     try:
@@ -273,7 +279,7 @@ class Listen(NamedTuple):
 
 def fetch_listens(config, start, end):
     """Listens from CARRY_OVER before `start` up to `end`, oldest first."""
-    fetch = fetch_maloja if config["maloja"]["url"] else fetch_listenbrainz
+    fetch = next(fetch for section, key, fetch in SOURCES if config[section][key])
     listens = fetch(config, start - CARRY_OVER, end)
     return sorted(l for l in listens if start - CARRY_OVER <= l.at < end)
 
@@ -341,6 +347,95 @@ def fetch_maloja(config, since, end):
         )
         for row in answer["list"]
     ]
+
+
+def fetch_tealfm(config, since, end):
+    """teal.fm plays are public records in your AT Protocol account."""
+    did, server = locate_account(config["tealfm"])
+    listens = {}
+    for collection in TEAL_COLLECTIONS:
+        cursor = None
+        while True:
+            query = {"repo": did, "collection": collection, "limit": 100}
+            if cursor:
+                query["cursor"] = cursor
+            page = http_json("GET", f"{server}/xrpc/com.atproto.repo.listRecords", query=query)
+            for record in page["records"]:
+                key = record["uri"].rsplit("/", 1)[-1]
+                listen = parse_teal(record["value"], tid_time(key))
+                # A play moved to the current type keeps its key; count it once.
+                if listen and key not in listens:
+                    listens[key] = listen
+            cursor = page.get("cursor")
+            if not cursor or not page["records"]:
+                break
+            # Records come newest key first. A key is made when the play is
+            # submitted, so once keys are this old no wanted plays can follow.
+            oldest = tid_time(key)
+            if oldest and oldest < since - 86400:
+                break
+    return listens.values()
+
+
+def locate_account(teal):
+    """The account's permanent id (DID) and the server that stores its records."""
+    did = teal["handle"].strip().removeprefix("@")
+    if not did.startswith("did:"):
+        did = http_json(
+            "GET",
+            teal["resolver"] + "/xrpc/com.atproto.identity.resolveHandle",
+            query={"handle": did},
+        )["did"]
+    if did.startswith("did:web:"):
+        document = http_json("GET", f"https://{did.removeprefix('did:web:')}/.well-known/did.json")
+    else:
+        document = http_json("GET", f"{teal['plc_directory']}/{did}")
+    for service in document.get("service") or []:
+        if service.get("id", "").endswith("#atproto_pds"):
+            return did, service["serviceEndpoint"].rstrip("/")
+    raise ApiError(f"no AT Protocol server found for {teal['handle']}")
+
+
+def tid_time(key):
+    """When an AT Protocol record key was made (Unix seconds), or None if it doesn't say."""
+    alphabet = "234567abcdefghijklmnopqrstuvwxyz"
+    if len(key) != 13 or any(c not in alphabet for c in key):
+        return None
+    number = 0
+    for c in key:
+        number = number * 32 + alphabet.index(c)
+    return (number >> 10) // 1_000_000  # microseconds, then a 10-bit clock id
+
+
+def parse_teal(play, fallback_time):
+    """A Listen, or None if unusable: apps write these records quite loosely."""
+    played = play.get("playedTime")
+    try:
+        at = float(played)
+        at = int(at / 1000 if at > 1e11 else at)
+    except (TypeError, ValueError):
+        try:
+            moment = datetime.fromisoformat(played)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            at = int(moment.timestamp())
+        except (TypeError, ValueError):
+            at = fallback_time
+    title = play.get("trackName")
+    if not at or not title:
+        return None
+    artists = [a.get("artistName") or a.get("name") for a in play.get("artists") or []]
+    artists = [a for a in artists or play.get("artistNames") or [] if a]
+    seconds = first_positive(play.get("duration"))
+    return Listen(at, seconds, ", ".join(artists) or "Unknown artist", title)
+
+
+# (config section, the setting that turns it on, how to fetch from it)
+SOURCES = (
+    ("listenbrainz", "username", fetch_listenbrainz),
+    ("maloja", "url", fetch_maloja),
+    ("tealfm", "handle", fetch_tealfm),
+)
 
 
 def songs_during(listens, start, end):
