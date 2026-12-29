@@ -35,16 +35,18 @@ subscription for API access since June 2026.
 The image is `ghcr.io/dangarion/strava-soundtrack`, for 64-bit Intel and AMD
 machines.
 
-1. As root, make a folder for the config and logins, starting from
-   [config.example.toml](config.example.toml):
+1. As root, make a folder for the config and logins:
 
        mkdir -p /opt/strava-soundtrack-docker/config /opt/strava-soundtrack-docker/data
        cd /opt/strava-soundtrack-docker
-       curl -fsSL -o config/config.toml https://raw.githubusercontent.com/DanGarion/strava-soundtrack/main/config.example.toml
        chown -R 1000:1000 . && chmod 700 config data
 
-2. Fill in `config/config.toml`: your Strava client ID and secret, and one source
-   of listens.
+2. Choose how to [configure it](#configuration): with variables in step 3, or with
+   a file:
+
+       curl -fsSL -o config/config.toml https://raw.githubusercontent.com/DanGarion/strava-soundtrack/main/config.example.toml
+       chown 1000:1000 config/config.toml && chmod 600 config/config.toml
+
 3. Deploy [compose.yaml](compose.yaml) with your stack manager, or with
    `docker compose up -d`. It needs no other files. Set these variables:
 
@@ -52,6 +54,7 @@ machines.
    | --- | --- |
    | `APP_DIR` | `/opt/strava-soundtrack-docker` |
    | `PUID`, `PGID` | The folder's owner, if not 1000 |
+   | Settings | Any from the table below, unless they are in the file |
 
 4. Connect to Strava. The browser can be on another computer:
 
@@ -67,9 +70,9 @@ If your Maloja server uses a private certificate, uncomment the line for it in
 `compose.yaml`.
 
 - **Logs:** `docker logs -f -t strava-soundtrack`. New activities, songs found and
-  updates are logged. To see every check too, set `log_every_check = true` under
-  `[service]` in the config.
-- **After changing the config:** `docker restart strava-soundtrack`
+  updates are logged. To see every check too, turn on `log_every_check`.
+- **After a change:** `docker restart strava-soundtrack` if it was in the file, or
+  redeploy if it was a variable.
 - **Updates:** pull the new image and redeploy. What changed is listed under
   [Releases](https://github.com/DanGarion/strava-soundtrack/releases).
 - **Versions:** `latest` is the newest release. To choose when to upgrade, use a
@@ -77,6 +80,30 @@ If your Maloja server uses a private certificate, uncomment the line for it in
   `edge` is the unreleased code on `main`.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep
   it private.
+
+## Configuration
+
+You need your Strava client ID and secret, and exactly one source of listens. Put
+them in `config.toml`, in environment variables, or some in each. If a setting is
+in both, the variable wins.
+
+| Setting | In the file | Variable |
+| --- | --- | --- |
+| Strava client ID | `client_id` under `[strava]` | `STRAVA_CLIENT_ID` |
+| Strava client secret | `client_secret` under `[strava]` | `STRAVA_CLIENT_SECRET` |
+| ListenBrainz username | `username` under `[listenbrainz]` | `LISTENBRAINZ_USERNAME` |
+| Maloja address | `url` under `[maloja]` | `MALOJA_URL` |
+| teal.fm handle | `handle` under `[tealfm]` | `TEALFM_HANDLE` |
+| Garmin notes | `enabled` under `[garmin]` | `GARMIN_ENABLED` |
+| Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
+
+[config.example.toml](config.example.toml) describes the rest. Their variables
+follow the same pattern, such as `SERVICE_POLL_MINUTES` or `FORMAT_HEADER`; add them
+under `environment` in `compose.yaml`. Separate lists with commas:
+`SERVICE_SPORT_TYPES=Run,Ride`. An empty variable counts as not set.
+
+Anyone who can manage your containers can read their variables, so keep the client
+secret in the file if that matters to you.
 
 ## Garmin Connect notes (optional)
 
@@ -90,7 +117,7 @@ changes something.
 
        docker exec -it strava-soundtrack strava-soundtrack garmin-auth
 
-2. In the config, set `enabled = true` under `[garmin]`, then restart.
+2. Set `enabled = true` under `[garmin]`, or `GARMIN_ENABLED=true`, then restart.
 3. `process --dry-run` now also shows which Garmin activity matches.
 
 Activities still come from Strava; the Garmin one is matched by start time. If

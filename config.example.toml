@@ -1,3 +1,6 @@
+# Every setting can also be an environment variable, named after its section and
+# setting: client_id under [strava] is STRAVA_CLIENT_ID. Variables win.
+#
 # Settings left commented out show their defaults.
 
 [strava]

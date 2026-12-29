@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -439,6 +440,52 @@ class EndToEnd(unittest.TestCase):
             with mock.patch("builtins.input", return_value=back.format("bad", "activity:read_all")):
                 self.assertEqual(self.cli("auth")[0], 1)
         self.assertEqual(app.State(self.dir).data["tokens"]["access_token"], "a1")
+
+
+class Config(unittest.TestCase):
+    def load(self, text=None, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/config.toml"
+            if text is not None:
+                Path(path).write_text(text)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(app, "DEFAULT_CONFIG", path):
+                return app.load_config(path)
+
+    ENV = {"STRAVA_CLIENT_ID": "1", "STRAVA_CLIENT_SECRET": "s", "MALOJA_URL": "http://m"}
+
+    def test_variables_alone(self):
+        config = self.load(
+            **self.ENV, GARMIN_ENABLED="True", SERVICE_POLL_MINUTES="7", TEALFM_HANDLE="",
+            SERVICE_RECHECK_HOURS="1.5", SERVICE_SPORT_TYPES="Run, Ride", FORMAT_HEADER="Songs:")
+        self.assertEqual(config["strava"]["client_id"], "1")
+        self.assertIs(config["garmin"]["enabled"], True)
+        self.assertEqual(config["service"]["poll_minutes"], 7)
+        self.assertEqual(config["service"]["recheck_hours"], 1.5)
+        self.assertEqual(config["service"]["sport_types"], ["Run", "Ride"])
+        self.assertEqual(config["service"]["settle_minutes"], 10)
+        self.assertEqual(config["format"]["header"], "Songs:")
+
+    def test_variables_win_over_file(self):
+        text = '[strava]\nclient_id = 5\nclient_secret = "f"\n[garmin]\nenabled = true\n'
+        config = self.load(text, STRAVA_CLIENT_SECRET="e", GARMIN_ENABLED="no", MALOJA_URL="m",
+                           STRAVA_CLIENT_ID="")
+        self.assertEqual(config["strava"]["client_id"], "5")
+        self.assertEqual(config["strava"]["client_secret"], "e")
+        self.assertIs(config["garmin"]["enabled"], False)
+
+    def test_mistakes(self):
+        for env, message in (
+            ({}, "STRAVA_CLIENT_ID"),
+            ({**self.ENV, "LISTENBRAINZ_USERNAME": "me"}, "exactly one source"),
+            ({**self.ENV, "GARMIN_ENABLED": "maybe"}, "GARMIN_ENABLED should be true or false"),
+            ({**self.ENV, "SERVICE_POLL_MINUTES": "5m"}, "SERVICE_POLL_MINUTES should be a number"),
+            ({**self.ENV, "SERVICE_POLL_MINUTES": "0"}, "at least 1"),
+        ):
+            with self.assertRaisesRegex(app.ConfigError, message):
+                self.load(**env)
+        with self.assertRaisesRegex(app.ConfigError, "cannot read"):
+            app.load_config("/nonexistent/config.toml")
 
 
 class Songs(unittest.TestCase):

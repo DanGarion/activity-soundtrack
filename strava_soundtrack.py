@@ -30,6 +30,7 @@ from typing import NamedTuple
 VERSION = os.environ.get("STRAVA_SOUNDTRACK_VERSION") or "dev"
 USER_AGENT = f"strava-soundtrack/{VERSION}"
 SERVICE_USER = "strava-soundtrack"
+DEFAULT_CONFIG = "/etc/strava-soundtrack/config.toml"
 REDIRECT_URI = "http://localhost/exchange_token"
 REQUIRED_SCOPES = {"activity:read_all", "activity:write"}
 
@@ -109,17 +110,47 @@ class RateLimited(ApiError):
 # --- configuration and state -------------------------------------------------
 
 
-def load_config(path):
+def env_name(section, key):
+    return f"{section}_{key}".upper()
+
+
+def parse_env(name, text, want):
+    """An environment variable's value as the type its setting needs."""
+    text = text.strip()
+    if want is bool:
+        if text.lower() in ("true", "yes", "on", "1"):
+            return True
+        if text.lower() in ("false", "no", "off", "0"):
+            return False
+        raise ConfigError(f"{name} should be true or false")
+    if want is int:
+        try:
+            return float(text) if "." in text else int(text)
+        except ValueError:
+            raise ConfigError(f"{name} should be a number") from None
+    if want is list:
+        return [item.strip() for item in text.split(",") if item.strip()]
+    return text
+
+
+def read_config_file(path):
     try:
         with open(path, "rb") as f:
-            user = tomllib.load(f)
+            return tomllib.load(f)
+    except FileNotFoundError as e:
+        if path == DEFAULT_CONFIG:
+            return {}  # everything may be set by environment variables
+        raise ConfigError(f"cannot read {path}: {e.strerror}") from e
     except OSError as e:
         raise ConfigError(f"cannot read {path}: {e.strerror}") from e
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path}: {e}") from e
 
+
+def load_config(path):
+    """Settings from the file, then from environment variables, which win."""
     config = {section: dict(values) for section, values in DEFAULTS.items()}
-    for section, values in user.items():
+    for section, values in read_config_file(path).items():
         if section not in config or not isinstance(values, dict):
             raise ConfigError(f"{path}: unknown section [{section}]")
         for key, value in values.items():
@@ -134,22 +165,32 @@ def load_config(path):
                 raise ConfigError(f"{path}: '{key}' should be a {want.__name__}")
             config[section][key] = value
 
+    for section, values in DEFAULTS.items():
+        for key, default in values.items():
+            name = env_name(section, key)
+            # Compose files pass on unset variables as empty, so empty means not set.
+            if os.environ.get(name, "").strip():
+                config[section][key] = parse_env(name, os.environ[name], type(default))
+
+    def setting(section, key):
+        return f"'{key}' in [{section}] or {env_name(section, key)}"
+
     for section, key in (
         ("strava", "client_id"),
         ("strava", "client_secret"),
         ("format", "header"),
     ):
         if not config[section][key]:
-            raise ConfigError(f"{path}: set '{key}' in [{section}]")
+            raise ConfigError(f"set {setting(section, key)}")
     if sum(bool(config[section][key]) for section, key, _ in SOURCES) != 1:
-        choices = ", ".join(f"'{key}' in [{section}]" for section, key, _ in SOURCES)
-        raise ConfigError(f"{path}: set exactly one of: {choices}")
+        choices = "; ".join(setting(section, key) for section, key, _ in SOURCES)
+        raise ConfigError(f"set exactly one source of listens: {choices}")
     if config["service"]["poll_minutes"] < 1:
-        raise ConfigError(f"{path}: poll_minutes must be at least 1")
+        raise ConfigError("poll_minutes must be at least 1")
     try:
         config["format"]["line"].format(n=1, artist="a", title="t")
     except (KeyError, ValueError, IndexError) as e:
-        raise ConfigError(f"{path}: 'line' may only use {{n}}, {{artist}} and {{title}}") from e
+        raise ConfigError("'line' may only use {n}, {artist} and {title}") from e
     return config
 
 
@@ -841,7 +882,7 @@ def cmd_garmin_auth(config, state_dir, args):
         garmin.save_login(api)
     print("\nConnected to Garmin.")
     if not config["garmin"]["enabled"]:
-        print("To use it, set 'enabled = true' in the [garmin] section of the config.")
+        print("To use it, set 'enabled = true' under [garmin] in the config, or GARMIN_ENABLED=true.")
 
 
 def drop_root():
@@ -859,7 +900,7 @@ def drop_root():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="strava-soundtrack", description=__doc__.split("\n")[0])
-    parser.add_argument("--config", default="/etc/strava-soundtrack/config.toml")
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--state-dir", default="/var/lib/strava-soundtrack")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("-v", "--verbose", action="store_true")

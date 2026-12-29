@@ -8,6 +8,16 @@ services:
     #   APP_DIR     folder on the host that holds "config" and "data" (absolute path)
     #   PUID, PGID  the user that owns them, if not 1000 (see: id -u, id -g)
     user: "${PUID:-1000}:${PGID:-1000}"
+    # Settings can go here or in config/config.toml; these win. Any setting works, as
+    # SECTION_SETTING. Set one source of listens only.
+    environment:
+      STRAVA_CLIENT_ID: ${STRAVA_CLIENT_ID:-}
+      STRAVA_CLIENT_SECRET: ${STRAVA_CLIENT_SECRET:-}
+      LISTENBRAINZ_USERNAME: ${LISTENBRAINZ_USERNAME:-}
+      MALOJA_URL: ${MALOJA_URL:-}
+      TEALFM_HANDLE: ${TEALFM_HANDLE:-}
+      GARMIN_ENABLED: ${GARMIN_ENABLED:-}
+      SERVICE_LOG_EVERY_CHECK: ${SERVICE_LOG_EVERY_CHECK:-}
     volumes:
       - ${APP_DIR:-.}/config:/etc/strava-soundtrack:ro
       - ${APP_DIR:-.}/data:/var/lib/strava-soundtrack
