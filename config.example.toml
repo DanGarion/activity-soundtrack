@@ -40,6 +40,8 @@ handle = ""
 # lookback_days = 7
 # Empty means every sport. Example: ["Run", "TrailRun", "Ride"]
 # sport_types = []
+# Also log every check, even when nothing has changed.
+# log_every_check = false
 
 [format]
 # header = "🎵 Songs from this activity:"

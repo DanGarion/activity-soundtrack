@@ -74,6 +74,7 @@ DEFAULTS = {
         "recheck_hours": 24,
         "lookback_days": 7,
         "sport_types": [],
+        "log_every_check": False,
     },
     "format": {
         "header": "🎵 Songs from this activity:",
@@ -600,6 +601,10 @@ def activity_block(config, activity):
     return len(songs), build_block(config, songs) if songs else None
 
 
+def name_of(activity):
+    return f"'{activity.get('name') or activity['id']}'"
+
+
 def sync(label, record, block, header, read, write):
     """Put `block` in one description, tracking progress in `record`. True if changed."""
     if record.get("edited") or block == record.get("block"):
@@ -618,7 +623,7 @@ def sync(label, record, block, header, read, write):
 def sync_strava(config, strava, activity, entry, block):
     id = activity["id"]
     return sync(
-        f"Strava activity {id}",
+        f"{name_of(activity)} on Strava",
         entry,
         block,
         config["format"]["header"],
@@ -635,7 +640,7 @@ def sync_garmin(config, garmin, activity, entry, block):
             raise ApiError("no Garmin activity with the same start time")
         record["id"] = match["activityId"]
     return sync(
-        f"Garmin activity {record['id']}",
+        f"{name_of(activity)} on Garmin",
         record,
         block,
         config["format"]["header"],
@@ -656,40 +661,55 @@ def poll(config, state, now=None):
 
     # Never touch activities from before the service was set up.
     after = max(state.data["since"], now - svc["lookback_days"] * 86400)
-    for activity in strava.activities(after):
+    activities = strava.activities(after)
+    log.debug("checked Strava: %d recent activities", len(activities))
+    for activity in activities:
         if svc["sport_types"] and activity.get("sport_type") not in svc["sport_types"]:
             continue
         start, end = activity_window(activity)
-        if now < end + svc["settle_minutes"] * 60:
-            continue
-        entry = entries.setdefault(
-            str(activity["id"]), {"start": start, "first_seen": int(now), "next_check": 0}
-        )
+        name = name_of(activity)
+        entry = entries.get(str(activity["id"]))
+        if entry is None:
+            ready = end + svc["settle_minutes"] * 60
+            entry = {"start": start, "first_seen": int(now), "next_check": ready}
+            entries[str(activity["id"])] = entry
+            log.info(
+                "new activity %s (id %s)%s",
+                name,
+                activity["id"],
+                f", looking for songs in {(ready - now) / 60:.0f} min" if ready > now else "",
+            )
         if entry.get("done") or now < entry["next_check"]:
             continue
         try:
-            block = activity_block(config, activity)[1]
+            count, block = activity_block(config, activity)
+            log.log(
+                logging.DEBUG if count == entry.get("songs") else logging.INFO,
+                "%s: %s",
+                name,
+                f"{count} song(s) found" if count else "no songs found yet",
+            )
+            entry["songs"] = count
             if block:
                 sync_strava(config, strava, activity, entry, block)
                 state.save()
         except (RateLimited, AuthError):
             raise
         except ApiError as e:
-            log.warning("activity %s: %s; will retry", activity["id"], e)
+            log.warning("%s: %s; will retry", name, e)
             continue
         if block and garmin:
             try:
                 sync_garmin(config, garmin, activity, entry, block)
             except ApiError as e:
-                log.warning("activity %s: not added to Garmin: %s", activity["id"], e)
+                log.warning("%s: not added to Garmin: %s", name, e)
                 if isinstance(e, (AuthError, RateLimited)):
                     garmin = None  # no point trying the others this time
         # Phones often submit listens late, so keep checking for a while.
         entry["next_check"] = int(now + svc["recheck_minutes"] * 60)
         if now >= entry["first_seen"] + svc["recheck_hours"] * 3600:
             entry["done"] = True
-            if not entry.get("block"):
-                log.info("activity %s: no more checks; no songs were added", activity["id"])
+            log.info("%s: finished, with %d song(s)", name, entry["songs"])
         state.save()
 
     keep_after = now - (svc["lookback_days"] + 30) * 86400
@@ -703,7 +723,14 @@ def poll(config, state, now=None):
 
 def cmd_run(config, state_dir, args):
     interval = config["service"]["poll_minutes"] * 60
-    log.info("watching Strava every %g minutes", config["service"]["poll_minutes"])
+    if config["service"]["log_every_check"]:
+        log.setLevel(logging.DEBUG)
+    log.info(
+        "started: listens from %s, adding songs to %s, checking Strava every %g min",
+        next(section for section, key, _ in SOURCES if config[section][key]),
+        "Strava and Garmin" if config["garmin"]["enabled"] else "Strava",
+        config["service"]["poll_minutes"],
+    )
     while True:
         delay = interval
         try:

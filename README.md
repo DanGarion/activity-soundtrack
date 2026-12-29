@@ -66,7 +66,9 @@ machines.
 If your Maloja server uses a private certificate, uncomment the line for it in
 `compose.yaml`.
 
-- **Logs:** `docker logs -f strava-soundtrack`
+- **Logs:** `docker logs -f -t strava-soundtrack`. New activities, songs found and
+  updates are logged. To see every check too, set `log_every_check = true` under
+  `[service]` in the config.
 - **After changing the config:** `docker restart strava-soundtrack`
 - **Updates:** pull the new `latest` image and redeploy.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep

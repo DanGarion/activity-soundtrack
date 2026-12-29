@@ -167,6 +167,23 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 60)
         self.assertIsNone(self.description())
 
+    def test_log_tells_the_story_once(self):
+        def logged(now):
+            with self.assertLogs("strava-soundtrack", "DEBUG") as caught:
+                self.poll(now)
+            return [r.getMessage() for r in caught.records if r.levelname == "INFO"]
+
+        self.assertEqual(logged(END + 60), [
+            "new activity 'Morning Run' (id 1), looking for songs in 9 min"])
+        self.assertEqual(logged(END + 120), [])
+        self.assertEqual(logged(END + 700), ["'Morning Run': no songs found yet"])
+        self.srv.listens = [listen(START + 10, "One")]
+        self.assertEqual(logged(END + 3000), [
+            "'Morning Run': 1 song(s) found", "'Morning Run' on Strava: description updated"])
+        self.assertEqual(logged(END + 6000), [])
+        self.assertEqual(logged(END + 90000), ["'Morning Run': finished, with 1 song(s)"])
+        self.assertEqual(logged(END + 99000), [])
+
     def test_late_listens_refresh_list(self):
         self.poll()
         self.assertIsNone(self.description())
