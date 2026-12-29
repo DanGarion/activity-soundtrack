@@ -23,6 +23,11 @@ url = ""
 # The handle you sign in to teal.fm with, e.g. "you.bsky.social". No password needed.
 handle = ""
 
+[garmin]
+# Also add the songs to the notes of the same activity on Garmin Connect.
+# First run "./install.sh --garmin" and "strava-soundtrack garmin-auth".
+# enabled = false
+
 [service]
 # How often to look for new activities.
 # poll_minutes = 5

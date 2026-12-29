@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Add the songs you played (from ListenBrainz, Maloja or teal.fm) to your Strava activity descriptions.
 
-Standard library only. Needs Python 3.11+ (Debian 12 "bookworm" or newer).
+Can also add them to the notes of the same activity on Garmin Connect.
+
+Standard library only, except for Garmin, which needs the garminconnect package.
+Needs Python 3.11+ (Debian 12 "bookworm" or newer), or 3.12+ for Garmin.
 """
 
 import argparse
 import contextlib
 import fcntl
+import getpass
 import json
 import logging
 import os
@@ -35,6 +39,8 @@ CARRY_OVER = 3600
 # (e.g. two scrobblers running), not a repeat play.
 DUPLICATE_GAP = 30
 LISTENS_PER_PAGE = 100
+# A Garmin activity is the same one if it started within this many seconds.
+GARMIN_START_GAP = 300
 # teal.fm's record types: current, then the one used until mid-2026.
 TEAL_COLLECTIONS = ("fm.teal.feed.play", "fm.teal.alpha.feed.play")
 
@@ -57,6 +63,9 @@ DEFAULTS = {
         "handle": "",
         "resolver": "https://public.api.bsky.app",
         "plc_directory": "https://plc.directory",
+    },
+    "garmin": {
+        "enabled": False,
     },
     "service": {
         "poll_minutes": 5,
@@ -87,7 +96,7 @@ class ApiError(Exception):
 
 
 class AuthError(ApiError):
-    """Strava credentials are missing or no longer accepted."""
+    """A login is missing or no longer accepted."""
 
 
 class RateLimited(ApiError):
@@ -267,6 +276,96 @@ class Strava:
         self._call("PUT", f"/activities/{activity_id}", form={"description": description})
 
 
+class Garmin:
+    """Garmin Connect, through the unofficial garminconnect package."""
+
+    def __init__(self, state_dir):
+        self.token_dir = str(Path(state_dir) / "garmin")
+        self._api = None
+
+    @staticmethod
+    def _library():
+        try:
+            import garminconnect
+        except ImportError as e:
+            raise ApiError("Garmin support isn't installed; run './install.sh --garmin'") from e
+        return garminconnect
+
+    def _call(self, action):
+        """Run action(api), turning the library's many errors into ours."""
+        library = self._library()
+        try:
+            if self._api is None:
+                if not (Path(self.token_dir) / "garmin_tokens.json").exists():
+                    raise AuthError(
+                        "not connected to Garmin yet; run 'strava-soundtrack garmin-auth'"
+                    )
+                api = library.Garmin()
+                # Refreshed logins are saved back to the same place.
+                api.client.load(self.token_dir)
+                self._api = api
+            return action(self._api)
+        except ApiError:
+            raise
+        except library.GarminConnectTooManyRequestsError as e:
+            raise RateLimited(f"Garmin is limiting requests: {e}") from e
+        except library.GarminConnectAuthenticationError as e:
+            raise AuthError(
+                f"Garmin login failed: {e}. If this keeps happening, "
+                "run 'strava-soundtrack garmin-auth' again"
+            ) from e
+        except Exception as e:  # HTTP and network errors, or a changed response
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            raise (RateLimited if status == 429 else ApiError)(
+                f"Garmin request failed: {type(e).__name__}: {e}", status
+            ) from e
+
+    def login(self, email, password):
+        library = self._library()
+        api = library.Garmin(email, password, prompt_mfa=lambda: input("Two-factor code: ").strip())
+        try:
+            api.login()
+        except Exception as e:
+            raise ApiError(f"Garmin login failed: {e}") from e
+        if not api.client.di_refresh_token:
+            raise ApiError("Garmin gave only a temporary login; please try again later")
+        return api
+
+    def save_login(self, api):
+        api.client.dump(self.token_dir)
+
+    def find(self, start):
+        """The Garmin activity that started closest to `start`, or None."""
+        # Garmin filters by local date; a day either side covers any timezone.
+        first, last = (
+            datetime.fromtimestamp(start + days * 86400, timezone.utc).strftime("%Y-%m-%d")
+            for days in (-1, 1)
+        )
+        found = self._call(
+            lambda api: [
+                (abs(utc_timestamp(a["startTimeGMT"]) - start), a["activityId"], a)
+                for a in api.get_activities_by_date(first, last)
+                if a.get("startTimeGMT")
+            ]
+        )
+        gap, _, activity = min(found, default=(GARMIN_START_GAP + 1, 0, None), key=lambda f: f[:2])
+        return activity if gap <= GARMIN_START_GAP else None
+
+    def description(self, activity_id):
+        return self._call(lambda api: api.get_activity(str(activity_id)).get("description"))
+
+    def set_description(self, activity_id, description):
+        self._call(lambda api: api.set_activity_description(str(activity_id), description))
+
+
+def utc_timestamp(text):
+    """Unix seconds for an ISO time that is in UTC unless it says otherwise."""
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return int(moment.timestamp())
+
+
 # --- songs -------------------------------------------------------------------
 
 
@@ -415,10 +514,7 @@ def parse_teal(play, fallback_time):
         at = int(at / 1000 if at > 1e11 else at)
     except (TypeError, ValueError):
         try:
-            moment = datetime.fromisoformat(played)
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=timezone.utc)
-            at = int(moment.timestamp())
+            at = utc_timestamp(played)
         except (TypeError, ValueError):
             at = fallback_time
     title = play.get("trackName")
@@ -478,10 +574,10 @@ def build_block(config, songs):
 
 
 def merge_description(description, old_block, new_block, header):
-    """The new description, or None if this activity should be left alone."""
+    """The new description, or None if it should be left alone."""
     description = (description or "").replace("\r\n", "\n")
     if old_block:
-        # If you edited or removed the list on Strava, your version wins.
+        # If you edited or removed the list yourself, your version wins.
         if old_block not in description:
             return None
         return description.replace(old_block, new_block, 1)
@@ -504,29 +600,55 @@ def activity_block(config, activity):
     return len(songs), build_block(config, songs) if songs else None
 
 
-def update_activity(config, strava, activity, entry):
-    """Bring one activity's song list up to date, recording progress in `entry`."""
-    label = f"activity {activity['id']}"
-    count, block = activity_block(config, activity)
-    if not block or block == entry.get("block"):
-        log.debug("%s: nothing new", label)
+def sync(label, record, block, header, read, write):
+    """Put `block` in one description, tracking progress in `record`. True if changed."""
+    if record.get("edited") or block == record.get("block"):
         return False
-    current = strava.activity(activity["id"]).get("description")
-    merged = merge_description(current, entry.get("block"), block, config["format"]["header"])
+    merged = merge_description(read(), record.get("block"), block, header)
     if merged is None:
         log.info("%s: song list already present or edited by hand, leaving it alone", label)
-        entry["done"] = True
+        record["edited"] = True
         return False
-    strava.set_description(activity["id"], merged)
-    entry["block"] = block
-    log.info("%s: description updated with %d song(s)", label, count)
+    write(merged)
+    record["block"] = block
+    log.info("%s: description updated", label)
     return True
+
+
+def sync_strava(config, strava, activity, entry, block):
+    id = activity["id"]
+    return sync(
+        f"Strava activity {id}",
+        entry,
+        block,
+        config["format"]["header"],
+        lambda: strava.activity(id).get("description"),
+        lambda text: strava.set_description(id, text),
+    )
+
+
+def sync_garmin(config, garmin, activity, entry, block):
+    record = entry.setdefault("garmin", {})
+    if "id" not in record:
+        match = garmin.find(activity_window(activity)[0])
+        if not match:
+            raise ApiError("no Garmin activity with the same start time")
+        record["id"] = match["activityId"]
+    return sync(
+        f"Garmin activity {record['id']}",
+        record,
+        block,
+        config["format"]["header"],
+        lambda: garmin.description(record["id"]),
+        lambda text: garmin.set_description(record["id"], text),
+    )
 
 
 def poll(config, state, now=None):
     now = now or time.time()
     svc = config["service"]
     strava = Strava(config, state)
+    garmin = Garmin(state.path.parent) if config["garmin"]["enabled"] else None
     if state.data["since"] is None:
         state.data["since"] = int(now)
         state.save()
@@ -546,18 +668,28 @@ def poll(config, state, now=None):
         if entry.get("done") or now < entry["next_check"]:
             continue
         try:
-            update_activity(config, strava, activity, entry)
+            block = activity_block(config, activity)[1]
+            if block:
+                sync_strava(config, strava, activity, entry, block)
+                state.save()
         except (RateLimited, AuthError):
             raise
         except ApiError as e:
             log.warning("activity %s: %s; will retry", activity["id"], e)
             continue
+        if block and garmin:
+            try:
+                sync_garmin(config, garmin, activity, entry, block)
+            except ApiError as e:
+                log.warning("activity %s: not added to Garmin: %s", activity["id"], e)
+                if isinstance(e, (AuthError, RateLimited)):
+                    garmin = None  # no point trying the others this time
         # Phones often submit listens late, so keep checking for a while.
         entry["next_check"] = int(now + svc["recheck_minutes"] * 60)
         if now >= entry["first_seen"] + svc["recheck_hours"] * 3600:
             entry["done"] = True
             if not entry.get("block"):
-                log.info("activity %s: no songs found, giving up", activity["id"])
+                log.info("activity %s: no more checks; no songs were added", activity["id"])
         state.save()
 
     keep_after = now - (svc["lookback_days"] + 30) * 86400
@@ -627,6 +759,7 @@ def cmd_auth(config, state_dir, args):
 def cmd_process(config, state_dir, args):
     with locked_state(state_dir) as state:
         strava = Strava(config, state)
+        garmin = Garmin(state_dir) if config["garmin"]["enabled"] else None
         activity = strava.activity(args.id) if args.id else strava.latest_activity()
         if not activity:
             print("No activities found.")
@@ -634,19 +767,51 @@ def cmd_process(config, state_dir, args):
         print(f"{activity['name']} ({activity['start_date']}, id {activity['id']})\n")
         if args.dry_run:
             print(activity_block(config, activity)[1] or "No songs found.")
-            print("\nDry run: nothing was changed on Strava.")
+            if garmin:
+                match = garmin.find(activity_window(activity)[0])
+                print(
+                    f"\nGarmin: matches {match.get('activityName')!r} (id {match['activityId']})"
+                    if match
+                    else "\nGarmin: no activity with the same start time"
+                )
+            print("\nDry run: nothing was changed.")
             return
         key = str(activity["id"])
+        block = activity_block(config, activity)[1]
+        if not block:
+            print("No songs found.")
+            return
         now = int(time.time())
         entry = state.data["activities"].get(key) or {
             "start": activity_window(activity)[0],
             "first_seen": now,
             "next_check": 0,
         }
-        changed = update_activity(config, strava, activity, entry)
         state.data["activities"][key] = entry
-        state.save()
-        print("Description updated." if changed else "No change made.")
+        try:
+            changed = sync_strava(config, strava, activity, entry, block)
+            print("Strava:", "description updated." if changed else "no change made.")
+            if garmin:
+                state.save()
+                changed = sync_garmin(config, garmin, activity, entry, block)
+                print("Garmin:", "notes updated." if changed else "no change made.")
+        finally:
+            state.save()
+
+
+def cmd_garmin_auth(config, state_dir, args):
+    garmin = Garmin(state_dir)
+    garmin._library()  # complain before asking for a password
+    print("Your password is used once to sign in and is not saved.\n")
+    email = input("Garmin email: ").strip()
+    password = getpass.getpass("Garmin password: ")
+    print("Signing in; this can take a minute or two...")
+    api = garmin.login(email, password)
+    with locked_state(state_dir):
+        garmin.save_login(api)
+    print("\nConnected to Garmin.")
+    if not config["garmin"]["enabled"]:
+        print("To use it, set 'enabled = true' in the [garmin] section of the config.")
 
 
 def drop_root():
@@ -669,6 +834,9 @@ def main(argv=None):
     parser.add_argument("-v", "--verbose", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("auth", help="connect to Strava (once)").set_defaults(func=cmd_auth)
+    commands.add_parser(
+        "garmin-auth", help="connect to Garmin (once, optional)"
+    ).set_defaults(func=cmd_garmin_auth)
     commands.add_parser("run", help="run the service loop").set_defaults(func=cmd_run)
     process = commands.add_parser("process", help="handle one activity now")
     process.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")

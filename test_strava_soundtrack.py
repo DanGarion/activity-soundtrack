@@ -3,8 +3,10 @@
 import contextlib
 import io
 import json
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -297,8 +299,117 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1. Artist – One", out)
         self.assertEqual(self.puts(), [])
-        self.assertIn("Description updated", self.cli("process", "1")[1])
-        self.assertIn("No change", self.cli("process", "1")[1])
+        self.assertIn("Strava: description updated", self.cli("process", "1")[1])
+        self.assertIn("Strava: no change", self.cli("process", "1")[1])
+
+    def use_garmin(self, **activities):
+        """Install a stand-in garminconnect package holding these activities."""
+        lib = types.ModuleType("garminconnect")
+        lib.error = None
+        lib.activities = {a["activityId"]: a for a in activities.values()}
+        lib.GarminConnectTooManyRequestsError = type("TooMany", (Exception,), {})
+        lib.GarminConnectAuthenticationError = type("Auth", (Exception,), {})
+
+        class Client:
+            di_refresh_token = "r"
+
+            def load(self, path):
+                assert (Path(path) / "garmin_tokens.json").read_text() == "tokens"
+
+            def dump(self, path):
+                Path(path).mkdir(exist_ok=True)
+                (Path(path) / "garmin_tokens.json").write_text("tokens")
+
+        class Garmin:
+            def __init__(self, email=None, password=None, prompt_mfa=None):
+                self.client, self.password = Client(), password
+
+            def login(self):
+                if self.password != "right":
+                    raise lib.GarminConnectAuthenticationError("bad password")
+
+            def get_activities_by_date(self, first, last):
+                if lib.error:
+                    raise lib.error
+                return [a for a in lib.activities.values()
+                        if first <= a["startTimeGMT"][:10] <= last]
+
+            def get_activity(self, id):
+                return lib.activities[int(id)]
+
+            def set_activity_description(self, id, text):
+                lib.activities[int(id)]["description"] = text
+
+        lib.Garmin = Garmin
+        patch = mock.patch.dict(sys.modules, garminconnect=lib)
+        patch.start()
+        self.addCleanup(patch.stop)
+        with mock.patch("builtins.input", return_value="me@example.com"), \
+                mock.patch.object(app.getpass, "getpass", return_value="right"):
+            self.assertEqual(self.cli("garmin-auth")[0], 0)
+        self.config_path.write_text(self.config_path.read_text() + "[garmin]\nenabled = true\n")
+        self.config = app.load_config(self.config_path)
+        return lib
+
+    def garmin_activity(self, id, start, **extra):
+        return {"activityId": id, "activityName": "Run", **extra, "startTimeGMT":
+                datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")}
+
+    def test_garmin(self):
+        lib = self.use_garmin(
+            a=self.garmin_activity(7, START + 2, description="Felt good"),
+            b=self.garmin_activity(8, START + 250), c=self.garmin_activity(9, START - 7200))
+        self.srv.listens = [listen(START + 10, "One")]
+        self.assertIn("matches 'Run' (id 7)", self.cli("process", "--dry-run")[1])
+        self.assertEqual(lib.activities[7]["description"], "Felt good")
+        self.poll()
+        self.assertEqual(self.description(), f"{HEADER}\n1. Artist – One")
+        self.assertEqual(lib.activities[7]["description"], f"Felt good\n\n{HEADER}\n1. Artist – One")
+        # A hand edit on Strava stops updates there, not on Garmin.
+        self.srv.activities[1]["description"] = "mine"
+        self.srv.listens.append(listen(START + 500, "Two"))
+        self.poll(END + 6000)
+        self.assertEqual(self.description(), "mine")
+        self.assertTrue(lib.activities[7]["description"].endswith("2. Artist – Two"))
+        lib.activities[7]["description"] = "mine too"
+        self.srv.listens.append(listen(START + 900, "Three"))
+        self.poll(END + 12000)
+        self.assertEqual(lib.activities[7]["description"], "mine too")
+        self.assertNotIn("description", lib.activities[8])
+
+    def test_garmin_trouble_does_not_affect_strava(self):
+        lib = self.use_garmin(a=self.garmin_activity(7, START))
+        self.srv.listens = [listen(START + 10, "One")]
+        for n, error in enumerate((lib.GarminConnectAuthenticationError("x"),
+                                   lib.GarminConnectTooManyRequestsError("x"), KeyError("x"))):
+            lib.error = error
+            self.poll(END + 700 + n * 3000)
+            self.assertIn("One", self.description())
+            self.assertNotIn("description", lib.activities[7])
+        lib.error = None
+        self.poll(END + 12000)
+        self.assertIn("One", lib.activities[7]["description"])
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_garmin_added_later_by_process(self):
+        self.srv.listens = [listen(START + 10, "One")]
+        self.poll()
+        lib = self.use_garmin(a=self.garmin_activity(7, START))
+        out = self.cli("process", "1")[1]
+        self.assertIn("Strava: no change", out)
+        self.assertIn("Garmin: notes updated", out)
+        self.assertIn("One", lib.activities[7]["description"])
+
+    def test_garmin_no_match_or_not_installed(self):
+        lib = self.use_garmin(a=self.garmin_activity(7, START + 400))
+        self.srv.listens = [listen(START + 10, "One")]
+        self.poll()
+        self.assertIsNotNone(self.description())
+        self.assertNotIn("description", lib.activities[7])
+        with mock.patch.dict(sys.modules, garminconnect=None), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.cli("garmin-auth")[0], 1)
+        self.assertIn("install.sh --garmin", err.getvalue())
 
     def test_cli_auth(self):
         back = "http://localhost/exchange_token?state={}&code=c&scope=read,activity:write,{}"
