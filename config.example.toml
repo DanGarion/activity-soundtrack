@@ -7,10 +7,16 @@ client_secret = ""
 # Strava plans to move its API to a new address in 2027. When it does, change this:
 # api_base = "https://www.strava.com/api/v3"
 
+# Where your listens come from: fill in either [listenbrainz] or [maloja].
+
 [listenbrainz]
 username = ""
 # Optional; listens are public. From https://listenbrainz.org/settings/
 # token = ""
+
+[maloja]
+# Address of your Maloja server, e.g. "http://192.168.1.10:42010". No API key needed.
+url = ""
 
 [service]
 # How often to look for new activities.

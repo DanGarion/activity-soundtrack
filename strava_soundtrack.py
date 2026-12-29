@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the songs you played (from ListenBrainz) to your Strava activity descriptions.
+"""Add the songs you played (from ListenBrainz or Maloja) to your Strava activity descriptions.
 
 Standard library only. Needs Python 3.11+ (Debian 12 "bookworm" or newer).
 """
@@ -18,8 +18,9 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 USER_AGENT = "strava-soundtrack/1.0"
 SERVICE_USER = "strava-soundtrack"
@@ -46,6 +47,9 @@ DEFAULTS = {
         "username": "",
         "token": "",
         "api_base": "https://api.listenbrainz.org",
+    },
+    "maloja": {
+        "url": "",
     },
     "service": {
         "poll_minutes": 5,
@@ -114,11 +118,14 @@ def load_config(path):
     for section, key in (
         ("strava", "client_id"),
         ("strava", "client_secret"),
-        ("listenbrainz", "username"),
         ("format", "header"),
     ):
         if not config[section][key]:
             raise ConfigError(f"{path}: set '{key}' in [{section}]")
+    if bool(config["listenbrainz"]["username"]) == bool(config["maloja"]["url"]):
+        raise ConfigError(
+            f"{path}: set either 'username' in [listenbrainz] or 'url' in [maloja], not both"
+        )
     if config["service"]["poll_minutes"] < 1:
         raise ConfigError(f"{path}: poll_minutes must be at least 1")
     try:
@@ -257,8 +264,31 @@ class Strava:
 # --- songs -------------------------------------------------------------------
 
 
+class Listen(NamedTuple):
+    at: int  # when playback started
+    seconds: float  # how long it played, or 0 if unknown
+    artist: str
+    title: str
+
+
 def fetch_listens(config, start, end):
     """Listens from CARRY_OVER before `start` up to `end`, oldest first."""
+    fetch = fetch_maloja if config["maloja"]["url"] else fetch_listenbrainz
+    listens = fetch(config, start - CARRY_OVER, end)
+    return sorted(l for l in listens if start - CARRY_OVER <= l.at < end)
+
+
+def first_positive(*candidates):
+    for value in candidates:
+        try:
+            if float(value or 0) > 0:
+                return float(value)
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def fetch_listenbrainz(config, since, end):
     lb = config["listenbrainz"]
     url = f"{lb['api_base']}/1/user/{urllib.parse.quote(lb['username'], safe='')}/listens"
     headers = {"Authorization": f"Token {lb['token']}"} if lb["token"] else {}
@@ -270,43 +300,59 @@ def fetch_listens(config, start, end):
         page = http_json(
             "GET", url, query={"max_ts": max_ts, "count": LISTENS_PER_PAGE}, headers=headers
         )["payload"]["listens"]
-        listens += [l for l in page if l["listened_at"] >= start - CARRY_OVER]
-        if len(page) < LISTENS_PER_PAGE or page[-1]["listened_at"] < start - CARRY_OVER:
-            break
+        listens += [parse_listenbrainz(row) for row in page]
+        if len(page) < LISTENS_PER_PAGE or page[-1]["listened_at"] < since:
+            return listens
         max_ts = page[-1]["listened_at"]
-    return sorted(listens, key=lambda l: l["listened_at"])
 
 
-def play_seconds(listen):
-    """How long the track played, or 0 if ListenBrainz wasn't told."""
-    info = listen["track_metadata"].get("additional_info") or {}
-    for key, scale in (
-        ("duration_played", 1),
-        ("duration_played_ms", 1000),
-        ("duration_ms", 1000),
-        ("duration", 1),
-    ):
-        try:
-            seconds = float(info.get(key) or 0) / scale
-        except (TypeError, ValueError):
-            continue
-        if seconds > 0:
-            return seconds
-    return 0
+def parse_listenbrainz(row):
+    meta = row["track_metadata"]
+    info = meta.get("additional_info") or {}
+    seconds = (
+        first_positive(info.get("duration_played"))
+        or first_positive(info.get("duration_played_ms")) / 1000
+        or first_positive(info.get("duration_ms")) / 1000
+        or first_positive(info.get("duration"))
+    )
+    return Listen(row["listened_at"], seconds, meta["artist_name"], meta["track_name"])
+
+
+def fetch_maloja(config, since, end):
+    # Maloja only filters by whole days, in its own timezone. Ask for a day extra
+    # on each side so any timezone is covered; fetch_listens trims the rest.
+    def day(timestamp, offset):
+        date = datetime.fromtimestamp(timestamp, timezone.utc) + timedelta(days=offset)
+        return date.strftime("%Y/%m/%d")
+
+    answer = http_json(
+        "GET",
+        config["maloja"]["url"].rstrip("/") + "/apis/mlj_1/scrobbles",
+        query={"from": day(since, -1), "until": day(end, 1)},
+    )
+    if not isinstance(answer, dict) or "list" not in answer:
+        raise ApiError(f"unexpected answer from Maloja: {str(answer)[:300]}")
+    return [
+        Listen(
+            row["time"],
+            first_positive(row.get("duration"), row["track"].get("length")),
+            ", ".join(row["track"].get("artists") or ["Unknown artist"]),
+            row["track"]["title"],
+        )
+        for row in answer["list"]
+    ]
 
 
 def songs_during(listens, start, end):
     """(artist, title) for each listen (sorted oldest first) heard in [start, end)."""
     unique, last_seen = [], {}
     for listen in listens:
-        meta = listen["track_metadata"]
-        song = (" ".join(meta["artist_name"].split()), " ".join(meta["track_name"].split()))
+        song = (" ".join(listen.artist.split()), " ".join(listen.title.split()))
         key = (song[0].casefold(), song[1].casefold())
-        at = listen["listened_at"]
-        if key in last_seen and at - last_seen[key] < DUPLICATE_GAP:
+        if key in last_seen and listen.at - last_seen[key] < DUPLICATE_GAP:
             continue
-        last_seen[key] = at
-        unique.append((at, play_seconds(listen), song))
+        last_seen[key] = listen.at
+        unique.append((listen.at, listen.seconds, song))
 
     songs = []
     for i, (at, seconds, song) in enumerate(unique):

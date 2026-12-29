@@ -1,4 +1,4 @@
-"""End-to-end tests against a local stand-in for Strava and ListenBrainz."""
+"""End-to-end tests against a local stand-in for Strava, ListenBrainz and Maloja."""
 
 import contextlib
 import io
@@ -6,7 +6,7 @@ import json
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -58,6 +58,14 @@ class Fake(BaseHTTPRequestHandler):
             rows = [l for l in srv.listens if l["listened_at"] < int(query["max_ts"])]
             rows.sort(key=lambda l: -l["listened_at"])
             return self.reply({"payload": {"listens": rows[: int(query["count"])]}})
+
+        if url.path == "/maloja/apis/mlj_1/scrobbles":
+            # Whole days in the server's timezone, newest first, like the real one.
+            tz = timezone(timedelta(hours=srv.tz))
+            first, last = (datetime.strptime(query[k], "%Y/%m/%d").replace(tzinfo=tz).timestamp()
+                           for k in ("from", "until"))
+            rows = [s for s in srv.scrobbles if first <= s["time"] < last + 86400]
+            return self.reply({"status": "ok", "list": rows[::-1]})
 
         if self.headers.get("Authorization") != f"Bearer {srv.access}":
             return self.reply({"message": "Authorization Error"}, 401)
@@ -192,6 +200,32 @@ class EndToEnd(unittest.TestCase):
         songs = app.songs_during(app.fetch_listens(self.config, START, END), START, END)
         self.assertEqual([t for _, t in songs], [f"T{i}" for i in range(350)])
 
+    def test_maloja(self):
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        text = self.config_path.read_text()
+        self.config_path.write_text(text + f'[maloja]\nurl = "{base}/maloja/"\n')
+        with self.assertRaises(app.ConfigError):  # both sources set
+            app.load_config(self.config_path)
+        self.config_path.write_text(
+            text.replace('"me"', '""') + f'[maloja]\nurl = "{base}/maloja/"\n')
+        self.config = app.load_config(self.config_path)
+
+        def scrobble(at, title, duration=None, length=None, artists=("A", "B")):
+            return {"time": at, "duration": duration, "origin": "x",
+                    "track": {"artists": list(artists), "title": title, "length": length}}
+
+        self.srv.scrobbles = [
+            scrobble(START - 9000, "Before"), scrobble(START - 60, "Carried", length=200),
+            scrobble(START + 200, "One", duration=100), scrobble(END - 1, "Two"),
+            scrobble(END, "After")]
+        for self.srv.tz in (-12, 0, 14):
+            self.srv.activities[1]["description"] = None
+            (self.dir / "state.json").write_text(json.dumps({"since": START - 100, "tokens": {
+                "access_token": "a0", "refresh_token": "r0", "expires_at": 9_999_999_999}}))
+            self.poll()
+            self.assertEqual(
+                self.description(), f"{HEADER}\n1. A, B – Carried\n2. A, B – One\n3. A, B – Two")
+
     def cli(self, *args):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(app, "drop_root"):
@@ -222,7 +256,7 @@ class EndToEnd(unittest.TestCase):
 
 class Songs(unittest.TestCase):
     def titles(self, *listens):
-        return [t for _, t in app.songs_during(list(listens), START, END)]
+        return [t for _, t in app.songs_during(map(app.parse_listenbrainz, listens), START, END)]
 
     def test_song_playing_at_start(self):
         self.assertEqual(self.titles(listen(START - 60, "A", duration_ms=200_000)), ["A"])

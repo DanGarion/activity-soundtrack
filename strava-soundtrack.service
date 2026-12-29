@@ -1,5 +1,5 @@
 [Unit]
-Description=Add ListenBrainz songs to Strava activities
+Description=Add the songs you played to Strava activities
 Wants=network-online.target
 After=network-online.target
 

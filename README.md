@@ -1,7 +1,8 @@
 # strava-soundtrack
 
 A small Debian service that watches for new Strava activities, looks up what you
-played during each one on ListenBrainz, and adds the songs to the description:
+played during each one on ListenBrainz or your own
+[Maloja](https://github.com/krateng/maloja) server, and adds the songs to the description:
 
     Easy one along the river.
 
@@ -17,8 +18,8 @@ It needs Debian 12 or newer and has no dependencies beyond `python3`.
    **Authorization Callback Domain** to `localhost`. Strava requires a paid
    subscription for API access since June 2026.
 2. As root, in this folder: `./install.sh`
-3. Put your Strava client ID and secret and your ListenBrainz username in
-   `/etc/strava-soundtrack/config.toml`.
+3. In `/etc/strava-soundtrack/config.toml`, put your Strava client ID and secret,
+   and either your ListenBrainz username or your Maloja address (not both).
 4. `strava-soundtrack auth`, and follow the prompts. The browser can be on
    another computer.
 5. `strava-soundtrack process --dry-run` shows the songs for your latest
@@ -39,7 +40,7 @@ After changing the config: `systemctl restart strava-soundtrack`
 - Your own text is kept. If you edit or delete the song list on Strava, it is
   not touched again.
 - The whole elapsed time counts, pauses included. A song already playing at the
-  start is included if ListenBrainz knows its length.
+  start is included if its length is known.
 - It polls rather than using Strava webhooks, which would need a public web
   address. That is one Strava request every five minutes.
 
