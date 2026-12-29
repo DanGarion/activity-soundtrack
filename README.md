@@ -70,7 +70,11 @@ If your Maloja server uses a private certificate, uncomment the line for it in
   updates are logged. To see every check too, set `log_every_check = true` under
   `[service]` in the config.
 - **After changing the config:** `docker restart strava-soundtrack`
-- **Updates:** pull the new `latest` image and redeploy.
+- **Updates:** pull the new image and redeploy. What changed is listed under
+  [Releases](https://github.com/DanGarion/strava-soundtrack/releases).
+- **Versions:** `latest` is the newest release. To choose when to upgrade, use a
+  version such as `1.0.0` in `compose.yaml` instead, or `1.0` to get only fixes.
+  `edge` is the unreleased code on `main`.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep
   it private.
 
@@ -158,7 +162,8 @@ This deletes the config and logins too:
 The program is one file, `strava_soundtrack.py`, and needs only Python 3.11+, plus
 `garminconnect` for Garmin.
 
-GitHub runs the tests and publishes a new image when code reaches `main`.
+GitHub runs the tests and publishes an image when code reaches `main` (`edge`) and
+when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
     python3 -m unittest -v
     docker build -t ghcr.io/dangarion/strava-soundtrack .

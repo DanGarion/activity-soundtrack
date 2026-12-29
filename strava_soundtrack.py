@@ -26,7 +26,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
-USER_AGENT = "strava-soundtrack/1.0"
+# Filled in when the image is built, or by install.sh.
+VERSION = os.environ.get("STRAVA_SOUNDTRACK_VERSION") or "dev"
+USER_AGENT = f"strava-soundtrack/{VERSION}"
 SERVICE_USER = "strava-soundtrack"
 REDIRECT_URI = "http://localhost/exchange_token"
 REQUIRED_SCOPES = {"activity:read_all", "activity:write"}
@@ -726,7 +728,8 @@ def cmd_run(config, state_dir, args):
     if config["service"]["log_every_check"]:
         log.setLevel(logging.DEBUG)
     log.info(
-        "started: listens from %s, adding songs to %s, checking Strava every %g min",
+        "version %s started: listens from %s, adding songs to %s, checking Strava every %g min",
+        VERSION,
         next(section for section, key, _ in SOURCES if config[section][key]),
         "Strava and Garmin" if config["garmin"]["enabled"] else "Strava",
         config["service"]["poll_minutes"],
@@ -858,6 +861,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="strava-soundtrack", description=__doc__.split("\n")[0])
     parser.add_argument("--config", default="/etc/strava-soundtrack/config.toml")
     parser.add_argument("--state-dir", default="/var/lib/strava-soundtrack")
+    parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("-v", "--verbose", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("auth", help="connect to Strava (once)").set_defaults(func=cmd_auth)

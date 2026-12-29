@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths-ignore: ["**.md"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 jobs:
@@ -23,11 +25,20 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # A release v1.2.3 becomes 1.2.3, 1.2 and latest; a push to main becomes edge.
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/dangarion/strava-soundtrack
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=edge,branch=main
       - uses: docker/build-push-action@v7
         with:
           context: .
           push: true
           pull: true
-          tags: |
-            ghcr.io/dangarion/strava-soundtrack:latest
-            ghcr.io/dangarion/strava-soundtrack:${{ github.sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.meta.outputs.version }}

@@ -36,6 +36,8 @@ install -d -o root -g $name -m 0750 /etc/$name
 [ -e /etc/$name/config.toml ] ||
     install -o root -g $name -m 0640 config.example.toml /etc/$name/config.toml
 install -m 0755 strava_soundtrack.py /usr/local/bin/$name
+version=$(git -c safe.directory='*' describe --tags 2>/dev/null || echo dev)
+sed -i "s|or \"dev\"|or \"${version#v}\"|" /usr/local/bin/$name
 sed -i "1s|.*|#!$python|" /usr/local/bin/$name
 install -m 0644 $name.service /etc/systemd/system/$name.service
 systemctl daemon-reload
