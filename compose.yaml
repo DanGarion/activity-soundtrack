@@ -1,16 +1,16 @@
 services:
   strava-soundtrack:
-    build: .
-    image: strava-soundtrack
+    image: ghcr.io/dangarion/strava-soundtrack:latest
     container_name: strava-soundtrack
     restart: unless-stopped
     init: true
-    # The user that owns ./config and ./data on the host. Set PUID and PGID in a
-    # .env file if yours isn't 1000 (see: id -u, id -g).
+    # Variables, set in your stack manager or a .env file:
+    #   APP_DIR     folder on the host that holds "config" and "data" (absolute path)
+    #   PUID, PGID  the user that owns them, if not 1000 (see: id -u, id -g)
     user: "${PUID:-1000}:${PGID:-1000}"
     volumes:
-      - ./config:/etc/strava-soundtrack:ro
-      - ./data:/var/lib/strava-soundtrack
+      - ${APP_DIR:-.}/config:/etc/strava-soundtrack:ro
+      - ${APP_DIR:-.}/data:/var/lib/strava-soundtrack
       # Only if your Maloja server uses a private certificate that this host trusts:
       # - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
     read_only: true

@@ -37,28 +37,37 @@ After changing the config: `systemctl restart strava-soundtrack`
 ## Docker instead
 
 Use this in place of `install.sh`, not alongside it: two copies would interfere
-with each other's logins. Garmin support is included in the image.
+with each other's logins. Garmin support is included in the image, which GitHub
+rebuilds on every push to `main`.
 
-    mkdir -m 700 config data
-    cp config.example.toml config/config.toml    # then fill it in
-    docker compose build
-    docker compose run --rm strava-soundtrack auth
-    docker compose run --rm strava-soundtrack garmin-auth    # optional
-    docker compose run --rm strava-soundtrack process --dry-run
-    docker compose up -d
+1. Make a folder for the config and logins, and fill in `config/config.toml`:
 
-If your user isn't 1000:1000, first put its ids in a `.env` file, for example
-`PUID=1001` and `PGID=1001`. Logs: `docker compose logs -f`. After changing the
-config: `docker compose restart`. To update: `git pull`, then
-`docker compose up -d --build`.
+       mkdir -p /opt/strava-soundtrack-docker/config /opt/strava-soundtrack-docker/data
+       cd /opt/strava-soundtrack-docker
+       cp /path/to/config.example.toml config/config.toml
+       chown -R 1000:1000 . && chmod 700 config data
 
-To move an existing install over, keeping its config and logins:
+2. Deploy `compose.yaml` with your stack manager or `docker compose up -d`. Set
+   `APP_DIR=/opt/strava-soundtrack-docker`, and `PUID` and `PGID` if the folder's
+   owner isn't 1000:1000.
+3. Connect the accounts, then try it:
 
-    sudo systemctl disable --now strava-soundtrack
-    sudo cp -r /etc/strava-soundtrack config
-    sudo cp -r /var/lib/strava-soundtrack data
-    sudo chown -R "$(id -u):$(id -g)" config data
-    docker compose up -d --build
+       docker exec -it strava-soundtrack strava-soundtrack auth
+       docker exec -it strava-soundtrack strava-soundtrack garmin-auth    # optional
+       docker exec -it strava-soundtrack strava-soundtrack process --dry-run
+
+Restart the container after changing the config. If the image is private, your
+Docker host needs to log in to ghcr.io with a token that has `read:packages`.
+
+To move an existing install over, keeping its config and logins, stop it with
+`systemctl disable --now strava-soundtrack`. Then, instead of step 1:
+
+    mkdir /opt/strava-soundtrack-docker && cd /opt/strava-soundtrack-docker
+    cp -r /etc/strava-soundtrack config
+    cp -r /var/lib/strava-soundtrack data
+    chown -R 1000:1000 .
+
+To build the image yourself: `docker build -t ghcr.io/dangarion/strava-soundtrack .`
 
 ## Garmin Connect notes (optional)
 
