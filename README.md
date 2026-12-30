@@ -16,6 +16,7 @@ If you like, it can also:
   fastest, as above
 - [replace titles like "Morning Run"](#new-titles-optional) with a song you played
 - [add songs to older activities](#add-songs-to-older-activities)
+- [post new activities on Bluesky](#bluesky-posts-optional)
 - [alert you](#alerts-optional) through ntfy or Discord when something stops working
 
 It runs in the background, watches for new Strava activities, and looks up your
@@ -108,6 +109,7 @@ in both, the variable wins.
 | Style of new titles | `style` under `[titles]` | `TITLES_STYLE` |
 | Units, `km` or `mi` | `units` under `[titles]` | `TITLES_UNITS` |
 | Pace for each song | `pace` under `[format]` | `FORMAT_PACE` |
+| Bluesky posts | `handle` and `app_password` under `[bluesky]` | `BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD` |
 | Alerts | `url` under `[alerts]` | `ALERTS_URL` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
@@ -216,6 +218,36 @@ changes something.
 Activities still come from Strava; the Garmin one is matched by start time. If
 Garmin fails, Strava is unaffected and Garmin is retried for 24 hours.
 
+## Bluesky posts (optional)
+
+Post new activities, with the whole song list in replies:
+
+    Running: Way Away (2.6 mi)
+
+    Ran 2.6 mi in 30:00 (11:33 /mi) with 9 songs by Jimmy Eat World, MxPx, Yellowcard and more.
+
+    🥇 Bleed American – Jimmy Eat World (8:56 /mi)
+    🥈 Responsibility – MxPx (9:35 /mi)
+    🥉 Ocean Avenue – Yellowcard (10:19 /mi)
+    🐢 First Date – blink-182 (17:53 /mi)
+
+1. Turn on [Garmin Connect notes](#garmin-connect-notes-optional). The posts are made from
+   Garmin's data, as Strava doesn't allow passing its data on.
+2. See what the post for your latest activity would look like. This posts nothing:
+
+       docker exec strava-soundtrack strava-soundtrack bluesky
+
+3. In Bluesky's settings, under "Privacy and security", make an app password. Set `handle`
+   and `app_password` under `[bluesky]`, then restart.
+
+From then on, each new activity is posted once, an hour after it ends (`delay_minutes`).
+The place and the time of day are left out. Only runs, walks, hikes and rides with a
+distance and songs are posted, and only if everyone can see them on Strava. To post one
+yourself, add its ID and `--post` to the command above.
+
+A post isn't changed or deleted afterwards, not even by `undo`. For only the first post,
+without the list, set `full_list = false`.
+
 ## How it behaves
 
 - Only activities that start after you ran `auth` are handled automatically. For
@@ -294,13 +326,12 @@ when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
 Ideas, not promises. First in line:
 
-- Share an activity and its top songs on Bluesky
-- Share it on WordPress, as a post for each activity or a weekly one
+- Share an activity on WordPress, as a post for each activity or a weekly one
 - Get songs from [Koito](https://github.com/gabehf/Koito)
 
 Maybe later:
 
-- Share on Mastodon or Threads
+- Share it on Mastodon or Threads
 - Get songs from [multi-scrobbler](https://github.com/FoxxMD/multi-scrobbler), Plex (through
   [Tautulli](https://tautulli.com)), Spotify, Last.fm (for those with a Pro subscription) or
   [Libre.fm](https://libre.fm)

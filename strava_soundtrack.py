@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import itertools
 import json
 import logging
@@ -103,6 +104,12 @@ DEFAULTS = {
         "line": "{n}. {title} – {artist}",
         "max_songs": 100,
         "pace": False,
+    },
+    "bluesky": {
+        "handle": "",
+        "app_password": "",
+        "delay_minutes": 60,
+        "full_list": True,
     },
     "alerts": {
         "url": "",
@@ -220,6 +227,12 @@ def load_config(path):
         raise ConfigError("units must be km or mi")
     if config["alerts"]["url"] and not config["alerts"]["url"].startswith(("https://", "http://")):
         raise ConfigError(f"{setting('alerts', 'url')} should start with https://")
+    if bool(config["bluesky"]["handle"]) != bool(config["bluesky"]["app_password"]):
+        raise ConfigError("Bluesky needs both 'handle' and 'app_password' in [bluesky]")
+    if config["bluesky"]["handle"] and not config["garmin"]["enabled"]:
+        raise ConfigError(
+            f"Bluesky posts are made from Garmin's data, so also set {setting('garmin', 'enabled')}"
+        )
     try:
         config["format"]["line"].format(n=1, artist="a", title="t")
     except (KeyError, ValueError, IndexError) as e:
@@ -677,14 +690,16 @@ def locate_account(teal):
     raise ApiError(f"no AT Protocol server found for {teal['handle']}")
 
 
+TID_ALPHABET = "234567abcdefghijklmnopqrstuvwxyz"
+
+
 def tid_time(key):
     """When an AT Protocol record key was made (Unix seconds), or None if it doesn't say."""
-    alphabet = "234567abcdefghijklmnopqrstuvwxyz"
-    if len(key) != 13 or any(c not in alphabet for c in key):
+    if len(key) != 13 or any(c not in TID_ALPHABET for c in key):
         return None
     number = 0
     for c in key:
-        number = number * 32 + alphabet.index(c)
+        number = number * 32 + TID_ALPHABET.index(c)
     return (number >> 10) // 1_000_000  # microseconds, then a 10-bit clock id
 
 
@@ -788,16 +803,21 @@ def template_pattern(template, **fields):
     return pattern
 
 
+def line_pattern(config):
+    """A regular expression for a song in the list, with or without a pace and a mark."""
+    return re.compile(
+        template_pattern(config["format"]["line"], n=r"\s*\d+", artist=".+?", title=".+?")
+        + r"(?: \(\S+ (?:/mi|/km|mph|km/h)\))?(?: [⚡🥇🥈🥉🐢])?\s*"
+    )
+
+
 def remove_block(config, description):
     """(description without our song list, songs removed), or None if the list was edited."""
     text = (description or "").replace("\r\n", "\n")
     before, header, rest = text.partition(config["format"]["header"])
     if not header:
         return text, 0
-    line = re.compile(
-        template_pattern(config["format"]["line"], n=r"\s*\d+", artist=".+", title=".+")
-        + r"(?: \(\S+ (?:/mi|/km|mph|km/h)\))?(?: [⚡🥇🥈🥉🐢])?\s*"
-    )
+    line = line_pattern(config)
     first, *lines = rest.split("\n")
     count = 0
     for text in lines:
@@ -908,6 +928,16 @@ def song_speeds(streams, start, songs):
     return speeds
 
 
+def rate_songs(activity, units, songs, streams, start):
+    """(pace of each song or None, marks by position in the list with the fastest first)"""
+    speeds = song_speeds(streams, start, songs)
+    ranked = sorted((i for i, s in enumerate(speeds) if s), key=lambda i: -speeds[i])
+    marks = dict(zip(ranked, "🥇🥈🥉")) if len(ranked) >= 3 else {}
+    if len(ranked) >= 5:  # with fewer, every song would have a mark
+        marks[ranked[-1]] = "🐢"
+    return [speed_text(activity, s, units) if s else None for s in speeds], marks
+
+
 def add_pace(config, activity, songs, record, read):
     """(song list with paces, title of the fastest song if known).
 
@@ -928,18 +958,14 @@ def add_pace(config, activity, songs, record, read):
             log.warning("%s: no pace for the songs yet: %s", name_of(activity), e)
             return plain, None
         streams, start = {}, 0  # typed in by hand, so nothing was measured
-    speeds = song_speeds(streams, start, songs)
-    ranked = sorted((i for i, s in enumerate(speeds) if s), key=lambda i: -speeds[i])
-    marks = dict(zip(ranked, "🥇🥈🥉")) if len(ranked) >= 3 else {}
-    if len(ranked) >= 5:  # with fewer, every song would have a mark
-        marks[ranked[-1]] = "🐢"
+    paces, marks = rate_songs(activity, units, songs, streams, start)
     notes = [
-        (f" ({speed_text(activity, s, units)})" if s else "") + (f" {marks[i]}" if i in marks else "")
-        for i, s in enumerate(speeds)
+        (f" ({pace})" if pace else "") + (f" {marks[i]}" if i in marks else "")
+        for i, pace in enumerate(paces)
     ]
     block = build_block(config, songs, notes)
     record["paced"] = [plain, block]
-    return block, songs[ranked[0]].title if marks else None
+    return block, songs[next(iter(marks))].title if marks else None
 
 
 def strava_block(config, strava, activity, songs, entry):
@@ -957,6 +983,13 @@ def strava_block(config, strava, activity, songs, entry):
     return block, None if config["garmin"]["enabled"] else fastest
 
 
+def as_strava(match):
+    """A Garmin activity in the form of one from Strava, as far as needed for paces."""
+    words = garmin_sport(match).split()
+    sport = next((kind for word, kind in GARMIN_SPORTS.items() if word in words), "")
+    return {"sport_type": sport, "name": match.get("activityName"), "id": match["activityId"]}
+
+
 def garmin_block(config, garmin, activity, songs, record, match=None):
     """The song list for Garmin. Any paces are from Garmin's own measurements."""
     plain = build_block(config, songs)
@@ -968,11 +1001,9 @@ def garmin_block(config, garmin, activity, songs, record, match=None):
     if not match:
         raise NoGarminMatch
     record["id"] = match["activityId"]
-    words = garmin_sport(match).split()
-    sport = next((kind for word, kind in GARMIN_SPORTS.items() if word in words), "")
     return add_pace(
         config,
-        {"sport_type": sport, "name": match.get("activityName"), "id": match["activityId"]},
+        as_strava(match),
         songs,
         record,
         lambda: (garmin.streams(match), 0),
@@ -1154,7 +1185,8 @@ def title_for(config, details, songs, used, fastest=None):
 
 def is_our_title(config, name, sport, metres, description):
     """Whether this program made this title. `description` is where the songs are listed."""
-    distance = "|".join(re.escape(distance_text(metres or 0, units)) for units in ("km", "mi"))
+    distances = [distance_text(metres or 0, units) for units in ("km", "mi")]
+    distance = "|".join(map(re.escape, distances))
     for style in (DEFAULT_STYLE, config["titles"]["style"]):
         pattern = template_pattern(style, sport=re.escape(sport), song=".+", distance=distance)
         match = re.fullmatch(pattern, one_line(name or ""))
@@ -1164,7 +1196,10 @@ def is_our_title(config, name, sport, metres, description):
             or match["song"].casefold() in (description or "").casefold()
         ):
             return True
-    return False
+    # In an earlier style: the exact distance and a song from our list.
+    lines = map(line_pattern(config).fullmatch, (description or "").splitlines())
+    listed = [plain_name(m["title"], 45) or "" for m in lines if m and "title" in m.groupdict()]
+    return has_any(name or "", distances) and has_any(name or "", listed)
 
 
 def default_title(activity):
@@ -1186,6 +1221,181 @@ def new_title(config, strava, activity, songs, state, fastest=None):
     details = strava.activity(activity["id"])  # it may have been renamed since it was listed
     used = {e.get("title_song") for e in state.data["activities"].values()}
     return title_for(config, details, songs, used, fastest)
+
+
+# --- Bluesky -----------------------------------------------------------------
+
+POST_LENGTH = 300
+VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
+
+
+def shorten(text, longest):
+    return text if len(text) <= longest else text[: longest - 1].rstrip() + "…"
+
+
+def compose_posts(config, match, description, songs, streams):
+    """The posts for a Garmin activity: one about it, then the song list as replies.
+
+    Everything is from Garmin and the songs, as Strava doesn't allow passing its data on.
+    The place and the time of day are left out on purpose.
+    """
+    units, activity = config["titles"]["units"], as_strava(match)
+    sport, metres, seconds = garmin_sport(match), match["distance"], match.get("duration")
+    distance = distance_text(metres, units)
+    paces, marks = rate_songs(activity, units, songs, streams, 0)
+
+    title = one_line(match.get("activityName") or "")
+    if not is_our_title(config, title, sport, metres, description):
+        title = f"{sport} ({distance})"  # Garmin's own has the place in it
+
+    summary = f"{VERBS[activity['sport_type']]} {distance}"
+    if seconds:
+        minutes, rest = divmod(round(seconds), 60)
+        hours, minutes = divmod(minutes, 60)
+        summary += f" in {f'{hours}:{minutes:02}' if hours else minutes}:{rest:02}"
+        if config["format"]["pace"]:
+            summary += f" ({speed_text(activity, metres / seconds, units)})"
+    summary += f" with {len(songs)} song{'s' if len(songs) > 1 else ''}"
+    counts = {}
+    for song in songs:
+        counts[song.artist] = counts.get(song.artist, 0) + 1
+    artists = sorted(counts, key=lambda a: -counts[a])
+
+    def credits(most):
+        names, more = artists[:most], len(artists) > most
+        if not names:
+            return "."
+        if more:
+            return f" by {', '.join(names)} and more."
+        return f" by {', '.join(names[:-1])} and {names[-1]}." if names[1:] else f" by {names[0]}."
+
+    def line(i):
+        song = songs[i]
+        return f"{marks.get(i, '🎵')} {song.title} – {song.artist}" + (f" ({paces[i]})" if paces[i] else "")
+
+    best = [line(i) for i in marks or range(min(3, len(songs)))]
+    # As much as fits: fewer artists first, then fewer songs.
+    for lines, most in [(best, 4), (best, 3), (best, 2), (best[:3], 3), (best[:3], 2),
+                        (best[:3], 0), (best[:2], 0), (best[:1], 0), ([], 0)]:
+        text = "\n\n".join(p for p in (title, summary + credits(most), "\n".join(lines)) if p)
+        if len(text) <= POST_LENGTH:
+            break
+    posts = [shorten(text, POST_LENGTH)]
+
+    if config["bluesky"]["full_list"]:
+        notes = [
+            (f" ({pace})" if pace else "") + (f" {marks[i]}" if i in marks else "")
+            for i, pace in enumerate(paces)
+        ]
+        for text in build_block(config, songs, notes).split("\n"):
+            text = shorten(text, POST_LENGTH)
+            if len(posts) > 1 and len(posts[-1]) + 1 + len(text) <= POST_LENGTH:
+                posts[-1] += "\n" + text
+            else:
+                posts.append(text)
+    return posts
+
+
+def posts_for(config, garmin, activity, songs):
+    """(the Garmin activity, posts). No posts for sports without a distance."""
+    match = garmin.find(activity_window(activity)[0])
+    if not match:
+        raise NoGarminMatch
+    if not as_strava(match)["sport_type"] or (match.get("distance") or 0) < 100:
+        return match, []
+    streams = garmin.streams(match) if config["format"]["pace"] else {}
+    description = garmin.description(match["activityId"])
+    return match, compose_posts(config, match, description, songs, streams)
+
+
+def make_tid(microseconds):
+    """An AT Protocol record key; the opposite of tid_time()."""
+    number, key = microseconds << 10, ""
+    for _ in range(13):
+        number, digit = divmod(number, 32)
+        key = TID_ALPHABET[digit] + key
+    return key
+
+
+class Bluesky:
+    def __init__(self, config):
+        self.did, self.server = locate_account(
+            {**config["tealfm"], "handle": config["bluesky"]["handle"]}
+        )
+        try:
+            session = self._send(
+                "com.atproto.server.createSession",
+                {"identifier": self.did, "password": config["bluesky"]["app_password"]},
+            )
+        except ApiError as e:
+            if e.status in (400, 401):
+                raise AuthError(f"Bluesky didn't accept the handle and app password ({e})") from e
+            raise
+        self.token = session["accessJwt"]
+
+    def _send(self, name, data, headers=None):
+        return http_json(
+            "POST",
+            f"{self.server}/xrpc/{name}",
+            body=json.dumps(data).encode(),
+            headers={"Content-Type": "application/json", **(headers or {})},
+        )
+
+    def _existing(self, key):
+        query = {"repo": self.did, "collection": "app.bsky.feed.post", "rkey": key}
+        try:
+            return http_json("GET", f"{self.server}/xrpc/com.atproto.repo.getRecord", query=query)
+        except ApiError as e:
+            if e.status in (400, 404):
+                return None
+            raise
+
+    def share(self, match, posts):
+        """Post them as a thread. False if that was done before.
+
+        The keys follow from the activity, so nothing can be posted twice. They look like
+        times, but give away no more than the day.
+        """
+        day = utc_timestamp(match["startTimeGMT"]) // 86400 - 1
+        digest = hashlib.sha256(f"{self.did} {match['activityId']}".encode()).digest()
+        base = day * 86400_000_000 + int.from_bytes(digest[:8], "big") % 86000_000_000
+        root = parent = None
+        added = False
+        for n, text in enumerate(posts):
+            key = make_tid(base + n)
+            record = {
+                "$type": "app.bsky.feed.post",
+                "text": text,
+                "createdAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z"),
+            }
+            if root:
+                record["reply"] = {"root": root, "parent": parent}
+            result = self._existing(key)
+            if not result:
+                added = True
+                result = self._send(
+                    "com.atproto.repo.putRecord",
+                    {"repo": self.did, "collection": "app.bsky.feed.post", "rkey": key, "record": record},
+                    {"Authorization": f"Bearer {self.token}"},
+                )
+            parent = {"uri": result["uri"], "cid": result["cid"]}
+            root = root or parent
+        return added
+
+
+def is_public(activity):
+    return not activity.get("private") and activity.get("visibility", "everyone") == "everyone"
+
+
+def share_on_bluesky(config, garmin, activity, songs):
+    label = name_of(activity)
+    if not is_public(activity):
+        log.info("%s: not posted on Bluesky, as not everyone can see it on Strava", label)
+        return
+    match, posts = posts_for(config, garmin, activity, songs)
+    if posts and Bluesky(config).share(match, posts):
+        log.info("%s: posted on Bluesky", label)
 
 
 # --- alerts ------------------------------------------------------------------
@@ -1346,10 +1556,15 @@ def poll(config, state, now=None):
     if state.data["since"] is None:
         state.data["since"] = int(now)
         state.save()
+    # Only activities from after Bluesky was turned on are posted.
+    if config["bluesky"]["handle"]:
+        state.data.setdefault("bluesky_since", int(now))
+    else:
+        state.data.pop("bluesky_since", None)
     entries = state.data["activities"]
 
     activities = strava.activities(listed_since(config, state, now))
-    results = {}  # the last error, or None if it worked, for "Adding songs" and "Garmin"
+    results = {}  # the last error, or None if it worked, by what was tried
     log.debug("checked Strava: %d recent activities", len(activities))
     for activity in activities:
         if svc["sport_types"] and activity.get("sport_type") not in svc["sport_types"]:
@@ -1419,6 +1634,23 @@ def poll(config, state, now=None):
                     results["Garmin"] = e
                 if isinstance(e, (AuthError, RateLimited)):
                     garmin = None  # no point trying the others this time
+        if (
+            config["bluesky"]["handle"]
+            and songs
+            and garmin
+            and not entry.get("shared")
+            and start >= state.data["bluesky_since"]
+            and (now >= end + config["bluesky"]["delay_minutes"] * 60 or last_check)
+        ):
+            try:
+                share_on_bluesky(config, garmin, activity, songs)
+                entry["shared"] = True
+                results.setdefault("Bluesky", None)
+            except NoGarminMatch:
+                pass
+            except ApiError as e:
+                log.warning("%s: not posted on Bluesky: %s", name, e)
+                results["Bluesky"] = e
         # Phones often submit listens late, so keep checking for a while.
         entry["next_check"] = int(now + svc["recheck_minutes"] * 60)
         if last_check:
@@ -1447,11 +1679,12 @@ def cmd_run(config, state_dir, args):
     if config["service"]["log_every_check"]:
         log.setLevel(logging.DEBUG)
     log.info(
-        "version %s started: listens from %s, adding songs to %s%s, checking Strava every %g min",
+        "version %s started: listens from %s, adding songs to %s%s%s, checking Strava every %g min",
         VERSION,
         next(section for section, key, _ in SOURCES if config[section][key]),
         "Strava and Garmin" if config["garmin"]["enabled"] else "Strava",
         ", making titles" if config["titles"]["enabled"] else "",
+        ", posting to Bluesky" if config["bluesky"]["handle"] else "",
         config["service"]["poll_minutes"],
     )
     while True:
@@ -1782,6 +2015,37 @@ def cmd_undo(config, state_dir, args):
     )
 
 
+def cmd_bluesky(config, state_dir, args):
+    if not config["garmin"]["enabled"]:
+        raise ConfigError("Bluesky posts are made from Garmin's data, so turn on Garmin first")
+    if args.post and not config["bluesky"]["handle"]:
+        raise ConfigError("set 'handle' and 'app_password' in [bluesky] first")
+    with locked_state(state_dir) as state:
+        strava = Strava(config, state)
+        activity = strava.activity(args.id) if args.id else strava.latest_activity()
+        songs = activity_songs(config, activity) if activity else []
+        if not songs:
+            print("No songs found, so there is nothing to post.")
+            return
+        match, posts = posts_for(config, Garmin(state_dir), activity, songs)
+        if not posts:
+            print("This isn't posted, as it has no distance.")
+            return
+        for n, text in enumerate(posts):
+            print(f"--- {f'Reply {n}' if n else 'Post'}, {len(text)} characters ---\n{text}\n")
+        if not is_public(activity):
+            print("Not everyone can see this activity on Strava, so the service wouldn't post it.")
+        if not args.post:
+            print("Preview: nothing was posted. Add --post to post it.")
+            return
+        added = Bluesky(config).share(match, posts)
+        print("Posted." if added else "Already posted before, so nothing was added.")
+        entry = state.data["activities"].get(str(activity["id"]))
+        if entry:
+            entry["shared"] = True
+            state.save()
+
+
 def cmd_test_alert(config, state_dir, args):
     if not config["alerts"]["url"]:
         raise ConfigError("set 'url' in [alerts] or ALERTS_URL first")
@@ -1846,6 +2110,10 @@ def main(argv=None):
         command.add_argument("--titles", action="store_true", help=titles)
         command.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
         command.set_defaults(func=func)
+    bluesky = commands.add_parser("bluesky", help="show the Bluesky post for an activity")
+    bluesky.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
+    bluesky.add_argument("--post", action="store_true", help="also post it, for all to see")
+    bluesky.set_defaults(func=cmd_bluesky)
     commands.add_parser("test-alert", help="send a test alert").set_defaults(func=cmd_test_alert)
     args = parser.parse_args(argv)
 

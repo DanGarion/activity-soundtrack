@@ -1,6 +1,7 @@
 """End-to-end tests against a local stand-in for Strava and the listen sources."""
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -92,6 +93,23 @@ class Fake(BaseHTTPRequestHandler):
             return self.reply({"service": [{
                 "id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
                 "serviceEndpoint": f"http://127.0.0.1:{srv.server_port}"}]})
+        if url.path == "/xrpc/com.atproto.server.createSession":
+            if json.loads(raw) != {"identifier": "did:plc:me", "password": "app-pass"}:
+                return self.reply({"error": "AuthenticationRequired"}, 401)
+            return self.reply({"accessJwt": "jwt"})
+        if url.path == "/xrpc/com.atproto.repo.getRecord":
+            assert query["repo"] == "did:plc:me" and query["collection"] == "app.bsky.feed.post"
+            if query["rkey"] not in srv.posts:
+                return self.reply({"error": "RecordNotFound"}, 400)
+            return self.reply({"uri": f"at://{query['rkey']}", "cid": "c", "value": {}})
+        if url.path == "/xrpc/com.atproto.repo.putRecord":
+            assert self.headers["Authorization"] == "Bearer jwt"
+            if len(srv.posts) >= srv.most_posts:
+                return self.reply({"error": "InternalServerError"}, 500)
+            data = json.loads(raw)
+            assert data["rkey"] not in srv.posts
+            srv.posts[data["rkey"]] = data["record"]
+            return self.reply({"uri": f"at://{data['rkey']}", "cid": "c"})
         if url.path == "/xrpc/com.atproto.repo.listRecords":
             assert query["repo"] == "did:plc:me"
             plays = srv.plays.get(query["collection"], {})
@@ -137,6 +155,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.generation, self.srv.refresh, self.srv.access = 0, "r0", "a0"
         self.srv.activities, self.srv.streams = {}, None
         self.srv.alerts, self.srv.alerts_work = [], True
+        self.srv.posts, self.srv.most_posts = {}, 99
         self.add_activity(1)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -594,6 +613,98 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("My own title: nothing to do", out)
         self.assertEqual(json.dumps([self.srv.activities, lib.activities]), before)
 
+    def test_undo_after_changing_the_style(self):
+        self.srv.activities[1]["distance"] = 5000
+        self.srv.listens = [listen(START + 10, "One")]
+        self.backfill("2027-01-15")
+        self.srv.activities[1]["name"] = "🎶 One – 5.0 km"
+        self.assertIn("renamed to 'Morning Run'",
+                      self.backfill("2027-01-15", "--titles", command="undo")[1])
+
+    def use_bluesky(self, **changes):
+        lib = self.use_garmin(a=self.garmin_activity(
+            7, START, activityName="Oslo Running", locationName="Oslo", distance=5000,
+            duration=3600.0, activityType={"typeKey": "running"}))
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        self.config_path.write_text(
+            self.config_path.read_text() + '[bluesky]\nhandle = "me.example"\napp_password = "app-pass"\n')
+        patch = mock.patch.object(app, "locate_account", return_value=("did:plc:me", base))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.config = app.load_config(self.config_path)
+        self.srv.activities[1].update(changes)
+        self.srv.listens = [listen(START + 10 + i, f"Song number {i}") for i in range(0, 1500, 100)]
+        self.poll(START)  # posts only what comes after it was turned on
+        return lib
+
+    def texts(self):
+        return [post["text"] for _, post in sorted(self.srv.posts.items())]
+
+    def test_bluesky(self):
+        lib = self.use_bluesky()
+        self.poll(END + 700)
+        self.assertEqual(self.texts(), [])  # not right after the activity
+        self.poll(END + 3700)
+        texts = self.texts()
+        self.assertTrue(texts[0].startswith(
+            "Running (5.0 km)\n\nRan 5.0 km in 1:00:00 with 15 songs by Artist.\n\n🎵 Song number 0 – Artist\n"))
+        self.assertEqual("\n".join(texts[1:]), lib.activities[7]["description"])
+        self.assertGreater(len(texts), 2)
+        self.assertLessEqual(max(map(len, texts)), 300)
+        self.assertNotIn("Oslo", json.dumps(self.srv.posts))
+        keys = sorted(self.srv.posts)
+        posts = [self.srv.posts[k] for k in keys]
+        self.assertNotIn("reply", posts[0])
+        for n, post in enumerate(posts[1:]):
+            self.assertEqual((post["reply"]["root"]["uri"], post["reply"]["parent"]["uri"]),
+                             (f"at://{keys[0]}", f"at://{keys[n]}"))
+        self.poll(END + 9000)
+        self.assertEqual(self.texts(), texts)
+        self.srv.posts.clear()  # deleted by hand: it doesn't come back
+        self.poll(END + 12000)
+        self.assertEqual(self.texts(), [])
+
+    def test_bluesky_continues_after_trouble(self):
+        self.use_bluesky()
+        self.srv.most_posts = 1
+        self.poll(END + 3700)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertIsNotNone(self.description())
+        self.srv.most_posts = 99
+        self.poll(END + 6000)  # the server checks that nothing is posted twice
+        self.assertGreater(len(self.texts()), 2)
+
+    def test_bluesky_leaves_out_what_is_not_public(self):
+        self.use_bluesky(visibility="followers_only")
+        self.poll(END + 3700)
+        self.srv.activities[1].update(visibility="everyone", private=True)
+        self.add_activity(2, START - 50)  # from before it was turned on
+        self.poll(END + 9000)
+        self.assertEqual(self.texts(), [])
+
+    def test_bluesky_wrong_password(self):
+        self.use_bluesky()
+        self.config["bluesky"]["app_password"] = "wrong"
+        self.config["alerts"]["url"] = f"http://127.0.0.1:{self.srv.server_port}/alert/topic"
+        self.check(END + 3700)
+        [text] = self.alerted()
+        self.assertIn("Bluesky isn't working", text)
+        self.assertNotIn("wrong", text)
+
+    def test_bluesky_command(self):
+        self.use_bluesky(visibility="only_me")
+        out = self.cli("bluesky")[1]
+        self.assertIn("Ran 5.0 km", out)
+        self.assertIn("the service wouldn't post it", out)
+        self.assertIn("nothing was posted", out)
+        self.assertEqual(self.texts(), [])
+        self.assertIn("Posted.", self.cli("bluesky", "1", "--post")[1])
+        count = len(self.texts())
+        self.assertIn("Already posted", self.cli("bluesky", "1", "--post")[1])
+        self.assertEqual(len(self.texts()), count)
+        self.srv.listens = []
+        self.assertIn("nothing to post", self.cli("bluesky")[1])
+
     def test_undo_is_not_undone_by_the_service(self):
         lib = self.use_garmin(a=self.garmin_activity(7, START))
         self.config["titles"]["enabled"] = True
@@ -892,6 +1003,34 @@ class Titles(unittest.TestCase):
         self.assertEqual(marks(1, 3, 4, 2), ("-🥈🥇🥉", "Song2"))
         self.assertEqual(marks(1, 3, None, 4, 2, 1.5), ("🐢🥈-🥇🥉-", "Song3"))
 
+    def test_posts(self):
+        config = copy.deepcopy(app.DEFAULTS)
+        config["titles"]["units"], config["format"]["pace"] = "mi", True
+        match = {"activityId": 1, "activityName": "Running: One (3.1 mi)", "distance": 5000,
+                 "duration": 1800, "activityType": {"typeKey": "running"}, "locationName": "Oslo"}
+        times = list(range(0, 1801, 5))
+        streams = {"time": {"data": times}, "distance": {"data": [0.0001 * t * (54000 - 10 * t) for t in times]}}
+
+        def posts(*names):
+            step = 1800 // len(names)
+            songs = [app.Song(a, t, i * step, (i + 1) * step) for i, (a, t) in enumerate(names)]
+            return app.compose_posts(config, match, "", songs, streams)
+
+        names = [("X", "One"), ("Y", "Two"), ("X", "Three"), ("Z", "Four"), ("X", "Five")]
+        text = posts(*names)[0]
+        self.assertIn("Running: One (3.1 mi)\n\nRan 3.1 mi in 30:00 (9:39 /mi) with 5 songs by X, Y and Z.\n\n🥇 One – X (", text)
+        self.assertIn("\n🐢 Five – X (", text)
+        for length in range(3, 330, 9):  # long names never make a post too long
+            for text in posts(*[(f"{i}" * length, f"{i}T" * length) for i in range(9)]):
+                self.assertLessEqual(len(text), 300)
+        config["bluesky"]["full_list"] = False
+        self.assertEqual(len(posts(*names)), 1)
+        self.assertIn("with 1 song by X.", posts(("X", "One"))[0])
+
+    def test_record_keys(self):
+        for microseconds in (0, 1_800_000_000_123_456):
+            self.assertEqual(app.tid_time(app.make_tid(microseconds)), microseconds // 1_000_000)
+
     def test_song_speeds(self):
         def speed(*steps):  # (seconds, metres), for one song
             times, metres = [0], [0]
@@ -929,13 +1068,15 @@ class Titles(unittest.TestCase):
         self.assertIsNone(title("Explained", name="Mine"))
 
     def test_our_titles(self):
-        config = {"titles": {**app.DEFAULTS["titles"], "style": "🎵 {song}"}}
+        config = {"titles": {**app.DEFAULTS["titles"], "style": "🎵 {song}"},
+                  "format": app.DEFAULTS["format"]}
         for name, expected in (
+            ("One, two (5.0 km)", True), ("One (5.1 km)", False), ("With A (5.0 km)", False),
             ("Running: Anything (5.0 km)", True), ("Running: Anything (3.1 mi)", True),
             ("Running: Anything (6.0 km)", False), ("Running: Anything", False),
             ("🎵 One", True), ("🎵 Two", False), ("Morning Run", False), (None, False),
         ):
-            self.assertIs(app.is_our_title(config, name, "Running", 5000, "1. A – One"), expected, name)
+            self.assertIs(app.is_our_title(config, name, "Running", 5000, "1. One – A"), expected, name)
 
     def test_default_title_made_again(self):
         for hour, sport, expected in ((6, "Run", "Morning Run"), (12, "TrailRun", "Lunch Trail Run"),
@@ -1018,6 +1159,14 @@ class Config(unittest.TestCase):
                 return app.load_config(path)
 
     ENV = {"STRAVA_CLIENT_ID": "1", "STRAVA_CLIENT_SECRET": "s", "MALOJA_URL": "http://m"}
+
+    def test_bluesky_settings(self):
+        garmin = {"GARMIN_ENABLED": "true"}
+        self.load(**self.ENV, **garmin, BLUESKY_HANDLE="a.b", BLUESKY_APP_PASSWORD="p")
+        with self.assertRaisesRegex(app.ConfigError, "needs both"):
+            self.load(**self.ENV, **garmin, BLUESKY_HANDLE="a.b")
+        with self.assertRaisesRegex(app.ConfigError, "Garmin's data"):
+            self.load(**self.ENV, BLUESKY_HANDLE="a.b", BLUESKY_APP_PASSWORD="p")
 
     def test_title_style(self):
         titles = self.load(**self.ENV, TITLES_STYLE="🎵 {song}", TITLES_AVOID="a b, c")["titles"]

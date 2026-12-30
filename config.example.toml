@@ -71,6 +71,17 @@ units = "km"
 # Strava and Garmin each get it from their own recording.
 # pace = false
 
+[bluesky]
+# Post each new activity that everyone can see on Strava, with its best songs. Needs
+# [garmin], as the posts are made from its data. See the README before turning it on.
+# handle = "you.bsky.social"
+# From Bluesky's settings, under "Privacy and security", "App passwords".
+# app_password = ""
+# How long to wait after the end of an activity.
+# delay_minutes = 60
+# Add the whole song list in replies to the post.
+# full_list = true
+
 [alerts]
 # Get a message when a login expires, or when something else fails for hours.
 # An ntfy topic, e.g. "https://ntfy.sh/a-name-nobody-can-guess", or a Discord webhook.
