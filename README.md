@@ -9,6 +9,13 @@ and optionally to its notes on Garmin Connect:
     1. Daft Punk – Contact
     2. Rick Astley – Never Gonna Give You Up
 
+If you like, it can also:
+
+- [show your pace during each song](#pace-for-each-song-optional), and which was the fastest
+- [replace titles like "Morning Run"](#new-titles-optional) with a song you played
+- [add songs to older activities](#add-songs-to-older-activities)
+- [alert you](#alerts-optional) through ntfy or Discord when something stops working
+
 It runs in the background, watches for new Strava activities, and looks up your
 listens on one of:
 
@@ -148,8 +155,8 @@ takes a while; if it's interrupted, run it again.
 ## New titles (optional)
 
 Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with the sport
-and a song you played, such as `Running: Way Away (3.2 mi)`. Song titles with words that suit a
-workout are preferred, and the same one isn't used twice in a week.
+and a song you played, such as `Running: Way Away (3.2 mi)`. Song titles with
+words that suit a workout are preferred, and the same one isn't used twice in a week.
 
 - **A race, or a personal record over 5K or more,** gets a title about that instead:
   `Running: River Trail, Hilly 10K Race`.
