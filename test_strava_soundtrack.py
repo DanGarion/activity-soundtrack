@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -65,6 +66,11 @@ class Fake(BaseHTTPRequestHandler):
             srv.access = f"a{srv.generation}"
             return self.reply({"access_token": srv.access, "refresh_token": srv.refresh,
                                "expires_at": 9_999_999_999})
+        if url.path.startswith("/redirect/"):
+            self.send_response(302)
+            self.send_header("Location", srv.redirect_to)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if url.path.startswith("/1/user/me/listens"):
             assert not ("min_ts" in query and "max_ts" in query)
             rows = [l for l in srv.listens if l["listened_at"] < int(query["max_ts"])]
@@ -271,6 +277,31 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(
                 self.description(), f"{HEADER}\n1. A, B – Carried\n2. A, B – One\n3. A, B – Two")
 
+    def test_redirects_stay_on_the_server(self):
+        port = self.srv.server_port
+        self.srv.redirect_to = "/did:plc:me"
+        self.assertIn("service", app.http_json("GET", f"http://127.0.0.1:{port}/redirect/"))
+        self.srv.redirect_to = f"http://localhost:{port}/did:plc:me"
+        self.srv.calls.clear()
+        with self.assertRaisesRegex(app.ApiError, "redirected to http://localhost"):
+            app.http_json("GET", f"http://127.0.0.1:{port}/redirect/")
+        self.assertEqual(len(self.srv.calls), 1)
+
+    def test_control_characters_are_removed(self):
+        self.srv.activities[1]["name"] = "Run\nERROR fake\x1b]52;c;eA==\x07"
+        self.srv.listens = [listen(START + 10, "Ti\x1b[31mtle\x9b 👩‍🎤", "Ar\x07tist")]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            app.main(["--config", str(self.config_path), "--state-dir", str(self.dir),
+                      "process", "--dry-run"])
+        self.assertIn("1. Artist – Ti[31mtle 👩‍🎤", out.getvalue())
+        with self.assertLogs("strava-soundtrack") as caught:
+            self.poll()
+        shown = [out.getvalue().replace("\n", "")] + [r.getMessage() for r in caught.records]
+        shown += [str(app.ApiError("bad\nERROR fake\x1b[2J")), self.description().replace("\n", "")]
+        for text in shown:
+            self.assertNotRegex(text, r"[\x00-\x1f\x7f-\x9f]")
+
     def test_tealfm(self):
         base = f"http://127.0.0.1:{self.srv.server_port}"
         self.config_path.write_text(
@@ -298,7 +329,10 @@ class EndToEnd(unittest.TestCase):
                tid(START + 400): {"trackName": "Two", "artistNames": ["C"],
                                   "playedTime": str(START + 400)}}
         self.srv.plays = {"fm.teal.feed.play": new, "fm.teal.alpha.feed.play": old}
-        self.poll()
+        with self.assertRaisesRegex(app.ApiError, "unusable server address"):
+            app.fetch_listens(self.config, START, END)  # the stand-in isn't https
+        with mock.patch.object(app, "server_address", lambda url: url):
+            self.poll()
         self.assertEqual(self.description(), "\n".join([
             HEADER, "1. A, B – Carried", "2. A, B – One", "3. C – Two", "4. A, B – Submitted late"]))
         # Stopped paging soon after passing the activity: 3 pages, not 12.
@@ -499,6 +533,37 @@ class Songs(unittest.TestCase):
         # Skipped before the activity began.
         self.assertEqual(self.titles(listen(START - 60, "A", duration=900),
                                      listen(START - 30, "B", duration=900)), ["B"])
+
+    def test_endless_pages(self):
+        """A server that always has another page must not keep us there."""
+        pages = {
+            "listens": {"payload": {"listens": [listen(END, "One")] * app.LISTENS_PER_PAGE}},
+            "listRecords": {"cursor": "same", "records": [
+                {"uri": f"at://did:plc:me/x/{tid(END + 86400)}", "value": {}}]},
+        }
+        config = {"listenbrainz": {"api_base": "http://x", "username": "me", "token": ""},
+                  "tealfm": {}}
+        with mock.patch.object(app, "locate_account", return_value=("did:plc:me", "http://x")), \
+                mock.patch.object(app, "http_json",
+                                  side_effect=lambda _, url, **kw: pages[re.split(r"[/.]", url)[-1]]
+                                  ) as fetch:
+            for source in (app.fetch_listenbrainz, app.fetch_tealfm):
+                fetch.reset_mock()
+                with self.assertRaisesRegex(app.ApiError, "gave up"):
+                    source(config, START, END)
+                self.assertEqual(fetch.call_count, app.MAX_PAGES)
+
+    def test_server_address(self):
+        for good in ("https://bsky.social", "https://pds.me.example:8443", "https://PDS.example/"):
+            self.assertEqual(app.server_address(good), good.rstrip("/"))
+        for bad in ("http://pds.example", "file:///etc/passwd", "https://127.0.0.1", "https://[::1]",
+                    "https://localhost", "https://2130706433", "https://0x7f.0x1", "https://u@x.example",
+                    "https://x.example/admin?a=1#", "https://x.example#", "https://x.example\n", None):
+            with self.assertRaises(app.ApiError):
+                app.server_address(bad)
+        for did in ("did:web:10.0.0.1", "did:web:x.example/a?b#"):
+            with self.assertRaises(app.ApiError):
+                app.locate_account({"handle": did})
 
     def test_teal_times(self):
         for value in (START, str(START), START * 1000, "2027-01-15T08:00:00Z",

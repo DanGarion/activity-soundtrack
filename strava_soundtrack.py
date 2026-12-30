@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import pwd
+import re
 import secrets
 import sys
 import time
@@ -42,6 +43,8 @@ CARRY_OVER = 3600
 # (e.g. two scrobblers running), not a repeat play.
 DUPLICATE_GAP = 30
 LISTENS_PER_PAGE = 100
+# Far more than anyone needs; stops a broken server from keeping us here forever.
+MAX_PAGES = 500
 # A Garmin activity is the same one if it started within this many seconds.
 GARMIN_START_GAP = 300
 # teal.fm's record types: current, then the one used until mid-2026.
@@ -89,13 +92,18 @@ DEFAULTS = {
 log = logging.getLogger("strava-soundtrack")
 
 
+def one_line(text):
+    """Text from elsewhere, without anything that could control a terminal or fake a log line."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", " ".join(str(text).split()))
+
+
 class ConfigError(Exception):
     pass
 
 
 class ApiError(Exception):
     def __init__(self, message, status=None):
-        super().__init__(message)
+        super().__init__(one_line(message))
         self.status = status
 
 
@@ -224,6 +232,21 @@ def locked_state(directory):
 # --- HTTP --------------------------------------------------------------------
 
 
+class SameServerRedirects(urllib.request.HTTPRedirectHandler):
+    """Logins are sent along with a redirect, so don't let one lead elsewhere."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(request.full_url), urllib.parse.urlsplit(newurl)
+        if new.hostname != old.hostname or (old.scheme == "https" and new.scheme != "https"):
+            raise ApiError(
+                f"{old.netloc} redirected to {new.scheme}://{new.netloc}, which was not followed"
+            )
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+
+opener = urllib.request.build_opener(SameServerRedirects)
+
+
 def http_json(method, url, *, query=None, form=None, headers=None):
     host = urllib.parse.urlsplit(url).netloc
     if query:
@@ -236,7 +259,7 @@ def http_json(method, url, *, query=None, form=None, headers=None):
         headers={"User-Agent": USER_AGENT, "Accept": "application/json", **(headers or {})},
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with opener.open(request, timeout=30) as response:
             return json.load(response)
     except urllib.error.HTTPError as e:
         body = e.read(500).decode("utf-8", "replace").strip()
@@ -445,7 +468,7 @@ def fetch_listenbrainz(config, since, end):
     # min_ts and max_ts can't be combined, so page backwards from the end.
     # Results are newest first and max_ts is exclusive.
     max_ts = end
-    while True:
+    for _ in range(MAX_PAGES):
         page = http_json(
             "GET", url, query={"max_ts": max_ts, "count": LISTENS_PER_PAGE}, headers=headers
         )["payload"]["listens"]
@@ -453,6 +476,7 @@ def fetch_listenbrainz(config, since, end):
         if len(page) < LISTENS_PER_PAGE or page[-1]["listened_at"] < since:
             return listens
         max_ts = page[-1]["listened_at"]
+    raise ApiError(f"gave up on ListenBrainz after {MAX_PAGES} pages of listens")
 
 
 def parse_listenbrainz(row):
@@ -498,7 +522,7 @@ def fetch_tealfm(config, since, end):
     listens = {}
     for collection in TEAL_COLLECTIONS:
         cursor = None
-        while True:
+        for _ in range(MAX_PAGES):
             query = {"repo": did, "collection": collection, "limit": 100}
             if cursor:
                 query["cursor"] = cursor
@@ -517,7 +541,17 @@ def fetch_tealfm(config, since, end):
             oldest = tid_time(key)
             if oldest and oldest < since - 86400:
                 break
+        else:
+            raise ApiError(f"gave up on teal.fm after {MAX_PAGES} pages of plays")
     return listens.values()
+
+
+def server_address(url):
+    """Check an address found in a public record: only https and a server name, no IP address."""
+    url = str(url).rstrip("/")
+    if not re.fullmatch(r"https://([a-z0-9-]+\.)+[a-z][a-z0-9-]*(:\d+)?", url, re.IGNORECASE):
+        raise ApiError(f"the AT Protocol account names an unusable server address: {url[:200]!r}")
+    return url
 
 
 def locate_account(teal):
@@ -530,12 +564,13 @@ def locate_account(teal):
             query={"handle": did},
         )["did"]
     if did.startswith("did:web:"):
-        document = http_json("GET", f"https://{did.removeprefix('did:web:')}/.well-known/did.json")
+        server = server_address("https://" + did.removeprefix("did:web:"))
+        document = http_json("GET", f"{server}/.well-known/did.json")
     else:
-        document = http_json("GET", f"{teal['plc_directory']}/{did}")
+        document = http_json("GET", f"{teal['plc_directory']}/{urllib.parse.quote(did, safe=':')}")
     for service in document.get("service") or []:
         if service.get("id", "").endswith("#atproto_pds"):
-            return did, service["serviceEndpoint"].rstrip("/")
+            return did, server_address(service["serviceEndpoint"])
     raise ApiError(f"no AT Protocol server found for {teal['handle']}")
 
 
@@ -582,7 +617,7 @@ def songs_during(listens, start, end):
     """(artist, title) for each listen (sorted oldest first) heard in [start, end)."""
     unique, last_seen = [], {}
     for listen in listens:
-        song = (" ".join(listen.artist.split()), " ".join(listen.title.split()))
+        song = (one_line(listen.artist), one_line(listen.title))
         key = (song[0].casefold(), song[1].casefold())
         if key in last_seen and listen.at - last_seen[key] < DUPLICATE_GAP:
             continue
@@ -645,7 +680,7 @@ def activity_block(config, activity):
 
 
 def name_of(activity):
-    return f"'{activity.get('name') or activity['id']}'"
+    return f"'{one_line(activity.get('name') or activity['id'])}'"
 
 
 def sync(label, record, block, header, read, write):
@@ -835,7 +870,7 @@ def cmd_process(config, state_dir, args):
         if not activity:
             print("No activities found.")
             return
-        print(f"{activity['name']} ({activity['start_date']}, id {activity['id']})\n")
+        print(one_line(f"{activity['name']} ({activity['start_date']}, id {activity['id']})") + "\n")
         if args.dry_run:
             print(activity_block(config, activity)[1] or "No songs found.")
             if garmin:
