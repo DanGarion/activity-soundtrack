@@ -182,7 +182,7 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
 - **Without music,** after waiting 3 hours for songs to arrive, it's named after a
   segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
 
-To change how they look, set `style` under `[titles]`, such as `"🎵 {song} ({distance})"`.
+To change how they look, set `style` under `[titles]`, such as `"🎵 {sport}: {song} ({distance})"`.
 It can use `{song}`, `{sport}` and `{distance}`, and applies to titles with a song. Set
 `prefer` and `avoid` to lists of your own words: songs with the first are chosen when
 possible, and songs and segments with the second never are.
