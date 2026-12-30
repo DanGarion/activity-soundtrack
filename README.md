@@ -6,13 +6,14 @@ and optionally to its notes on Garmin Connect:
     Easy one along the river.
 
     🎵 Songs from this activity:
-    1. Bleed American – Jimmy Eat World
-    2. Responsibility – MxPx
-    3. Ocean Avenue – Yellowcard
+    1. Bleed American – Jimmy Eat World (9:34 /mi) 🥇
+    2. Responsibility – MxPx (9:51 /mi) 🥈
+    3. Ocean Avenue – Yellowcard (10:12 /mi) 🥉
 
 If you like, it can also:
 
-- [show your pace during each song](#pace-for-each-song-optional), with medals for the fastest
+- [show your pace during each song](#pace-for-each-song-optional), with medals for the
+  fastest, as above
 - [replace titles like "Morning Run"](#new-titles-optional) with a song you played
 - [add songs to older activities](#add-songs-to-older-activities)
 - [alert you](#alerts-optional) through ntfy or Discord when something stops working
