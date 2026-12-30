@@ -96,7 +96,9 @@ in both, the variable wins.
 | teal.fm handle | `handle` under `[tealfm]` | `TEALFM_HANDLE` |
 | Garmin notes | `enabled` under `[garmin]` | `GARMIN_ENABLED` |
 | New titles | `enabled` under `[titles]` | `TITLES_ENABLED` |
-| Units in titles, `km` or `mi` | `units` under `[titles]` | `TITLES_UNITS` |
+| Units, `km` or `mi` | `units` under `[titles]` | `TITLES_UNITS` |
+| Pace for each song | `pace` under `[format]` | `FORMAT_PACE` |
+| Alerts | `url` under `[alerts]` | `ALERTS_URL` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
 [config.example.toml](config.example.toml) describes the rest. Their variables
@@ -106,6 +108,42 @@ under `environment` in `compose.yaml`. Separate lists with commas:
 
 Anyone who can manage your containers can read their variables, so keep the client
 secret in the file if that matters to you.
+
+## Pace for each song (optional)
+
+Turn on `pace` under `[format]` to see how fast you went during each song, and which one
+was the fastest:
+
+    1. Daft Punk – Contact (9:34 /mi) ⚡
+    2. Rick Astley – Never Gonna Give You Up (10:12 /mi)
+
+Pauses don't count. Rides show the speed instead. It depends on when the listening
+service says a song started, so treat it as approximate. Garmin gets the list without
+it, because Strava doesn't allow passing its data on.
+
+## Alerts (optional)
+
+Get a message when a login has expired, or when something else has failed for 6 hours,
+and another when it works again. Set `url` under `[alerts]` to one of:
+
+- **[ntfy](https://ntfy.sh):** a topic, such as `https://ntfy.sh/a-name-nobody-can-guess`.
+  Anyone who knows the name can read it. For a protected topic, set `token` too.
+- **Discord:** a webhook address, from the channel's settings under Integrations.
+
+Then try it: `docker exec strava-soundtrack strava-soundtrack test-alert`
+
+If the program itself has stopped, it can't tell you.
+
+## Add songs to older activities
+
+Give the first and last day. Look at the plan first:
+
+    docker exec strava-soundtrack strava-soundtrack backfill 2026-10-01 2026-10-31 --dry-run
+
+Drop `--dry-run` to add the songs, on Garmin too if that is on. Activities that already
+list the songs, even from another program, are left alone. Add `--titles` to also replace
+Strava's own titles. Strava allows about 25 activities every 15 minutes, so a long period
+takes a while; if it's interrupted, run it again.
 
 ## New titles (optional)
 
@@ -150,7 +188,8 @@ Garmin fails, Strava is unaffected and Garmin is retried for 24 hours.
 ## How it behaves
 
 - Only activities that start after you ran `auth` are handled automatically. For
-  an older one: `process ACTIVITY_ID` (the number in its URL).
+  older ones, see [above](#add-songs-to-older-activities), or use `process ACTIVITY_ID`
+  (the number in its URL) for just one.
 - Songs are added within minutes of upload, but at least 10 minutes after the
   activity ends, so your phone has time to submit its listens. The list is then
   refreshed for 24 hours to catch late ones.
@@ -218,6 +257,10 @@ when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
     python3 -m unittest -v
     docker build -t ghcr.io/dangarion/strava-soundtrack .
+
+### Possible future updates
+
+- A setting for the style of new titles, and your own words to prefer or avoid.
 
 ## License
 

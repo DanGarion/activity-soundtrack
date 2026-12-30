@@ -35,7 +35,7 @@ handle = ""
 # Set to true to replace titles like "Morning Run" with the sport, a song you played
 # and the distance. Titles you wrote yourself are left alone.
 enabled = false
-# "km" or "mi"
+# "km" or "mi", also used for the pace in the song list.
 units = "km"
 
 [service]
@@ -59,3 +59,13 @@ units = "km"
 # line = "{n}. {artist} – {title}"
 # 0 means no limit.
 # max_songs = 100
+# Add your pace (or speed, on rides) during each song, and a ⚡ after the fastest one.
+# Only on Strava.
+# pace = false
+
+[alerts]
+# Get a message when a login expires, or when something else fails for hours.
+# An ntfy topic, e.g. "https://ntfy.sh/a-name-nobody-can-guess", or a Discord webhook.
+# url = ""
+# Only for ntfy topics that need an access token.
+# token = ""

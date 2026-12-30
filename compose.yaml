@@ -19,6 +19,8 @@ services:
       GARMIN_ENABLED: ${GARMIN_ENABLED:-}
       TITLES_ENABLED: ${TITLES_ENABLED:-}
       TITLES_UNITS: ${TITLES_UNITS:-}
+      FORMAT_PACE: ${FORMAT_PACE:-}
+      ALERTS_URL: ${ALERTS_URL:-}
       SERVICE_LOG_EVERY_CHECK: ${SERVICE_LOG_EVERY_CHECK:-}
     volumes:
       - ${APP_DIR:-.}/config:/etc/strava-soundtrack:ro

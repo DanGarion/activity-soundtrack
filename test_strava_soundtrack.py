@@ -101,14 +101,27 @@ class Fake(BaseHTTPRequestHandler):
                              "value": plays[k]} for k in keys],
                 **({"cursor": keys[-1]} if keys else {})})
 
+        if url.path.startswith("/alert/"):
+            srv.alerts.append((raw, self.headers.get("Authorization")))
+            self.send_response(204 if srv.alerts_work else 500)
+            self.send_header("Content-Length", "0") if not srv.alerts_work else None
+            return self.end_headers()
         if self.headers.get("Authorization") != f"Bearer {srv.access}":
             return self.reply({"message": "Authorization Error"}, 401)
         if srv.limited:
             return self.reply({"message": "Rate Limit Exceeded"}, 429)
         if url.path == "/api/athlete/activities":
-            rows = [a for a in srv.activities.values()
-                    if datetime.fromisoformat(a["start_date"]).timestamp() > int(query.get("after", 0))]
+            rows = [a for a in srv.activities.values() if int(query.get("after", 0))
+                    < datetime.fromisoformat(a["start_date"]).timestamp()
+                    < int(query.get("before", 1e11))]
+            page, size = int(query.get("page", 1)), int(query.get("per_page", 30))
+            rows = rows[(page - 1) * size:page * size]
             return self.reply([{k: v for k, v in a.items() if k != "description"} for a in rows])
+        if url.path.endswith("/streams"):
+            assert query == {"keys": "time,distance,moving", "key_by_type": "true"}
+            if not srv.streams:
+                return self.reply({"message": "Resource Not Found"}, 404)
+            return self.reply({k: {"data": v} for k, v in srv.streams.items()})
         activity = srv.activities[int(url.path.rsplit("/", 1)[1])]
         if self.command == "PUT":
             activity.update(form)
@@ -122,7 +135,8 @@ class EndToEnd(unittest.TestCase):
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
         self.srv.calls, self.srv.listens, self.srv.limited = [], [], False
         self.srv.generation, self.srv.refresh, self.srv.access = 0, "r0", "a0"
-        self.srv.activities = {}
+        self.srv.activities, self.srv.streams = {}, None
+        self.srv.alerts, self.srv.alerts_work = [], True
         self.add_activity(1)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -145,6 +159,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.activities[id] = {
             "id": id, "name": "Morning Run", "sport_type": sport, "elapsed_time": 3600,
             "start_date": datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "start_date_local": datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "description": description}
 
     def poll(self, now=END + 700):
@@ -249,7 +264,7 @@ class EndToEnd(unittest.TestCase):
     def test_paging(self):
         self.srv.listens = [listen(START + i * 10, f"T{i}") for i in range(350)]
         songs = app.songs_during(app.fetch_listens(self.config, START, END), START, END)
-        self.assertEqual([t for _, t in songs], [f"T{i}" for i in range(350)])
+        self.assertEqual([s.title for s in songs], [f"T{i}" for i in range(350)])
 
     def test_maloja(self):
         base = f"http://127.0.0.1:{self.srv.server_port}"
@@ -346,6 +361,176 @@ class EndToEnd(unittest.TestCase):
                     self.assertEqual(app.main(command + extra), 0)
                 self.assertIn(f"New title: {title}", out.getvalue())
                 self.assertEqual(self.srv.activities[1]["name"], name)
+
+    def use_pace(self):
+        self.config["format"]["pace"] = True
+        # 4 m/s, then 5 m/s, then 2 m/s with a pause, one sample every 5 seconds.
+        times, metres, moving = [0], [0], [False]
+        while times[-1] < 3600:
+            at = times[-1] + 5
+            paused = 700 <= at < 800
+            speed = 0 if paused else 4 if at <= 300 else 5 if at <= 600 else 2
+            times.append(at), metres.append(metres[-1] + speed * 5), moving.append(not paused)
+        self.srv.streams = {"time": times, "distance": metres, "moving": moving}
+
+    def streamed(self):
+        return sum(c[1].endswith("/streams") for c in self.srv.calls)
+
+    def test_pace(self):
+        self.use_pace()
+        lib = self.use_garmin(a=self.garmin_activity(7, START))
+        self.config["format"]["pace"] = True
+        self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
+        self.poll()
+        self.assertEqual(self.description(), "\n".join([
+            HEADER, "1. Artist – A (4:10 /km)", "2. Artist – B (3:20 /km) ⚡", "3. Artist – C (8:20 /km)"]))
+        self.assertTrue(lib.activities[7]["description"].endswith("1. Artist – A\n2. Artist – B\n3. Artist – C"))
+        self.poll(END + 3000)
+        self.assertEqual(self.streamed(), 1)  # not asked again for the same songs
+        self.srv.listens.append(listen(START + 3590, "D"))  # too short to measure
+        self.poll(END + 6000)
+        self.assertTrue(self.description().endswith("(8:20 /km)\n4. Artist – D"))
+        self.assertEqual((self.streamed(), len(self.puts())), (2, 2))
+
+    def test_no_pace_without_measurements(self):
+        self.config["format"]["pace"] = True
+        self.srv.listens = [listen(START, "A")]
+        self.poll()
+        self.assertEqual(self.description(), f"{HEADER}\n1. Artist – A")
+
+    def alerted(self):
+        texts = [raw for raw, _ in self.srv.alerts]
+        self.srv.alerts.clear()
+        return texts
+
+    def check(self, now):
+        with app.locked_state(self.dir) as state:
+            try:
+                app.check(self.config, state, now)
+            except app.ApiError:
+                pass
+
+    def test_alerts(self):
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        self.config["alerts"].update(url=f"{base}/alert/topic", token="t")
+        self.check(END + 700)
+        self.assertEqual(self.alerted(), [])
+        # A short outage is not worth a message; a long one is worth one.
+        self.srv.limited, hour = True, 3600
+        for hours in (1, 2, 3, 4, 5, 6):
+            self.check(END + hours * hour)
+        self.assertEqual(self.alerted(), [])
+        self.srv.alerts_work = False
+        self.check(END + 7 * hour)
+        self.srv.alerts_work = True
+        self.assertEqual(len(self.alerted()), 1)
+        self.check(END + 8 * hour)  # tried again, as it didn't arrive
+        self.check(END + 9 * hour)
+        self.assertEqual(self.srv.alerts[0][1], "Bearer t")
+        [text] = self.alerted()
+        self.assertIn("Strava isn't working", text)
+        self.srv.limited = False
+        self.check(END + 10 * hour)
+        self.assertEqual(self.alerted(), ["Strava is working again."])
+        self.check(END + 11 * hour)
+        # An expired login needs you, so that is told at once.
+        self.srv.access = self.srv.refresh = "other"
+        self.check(END + 12 * hour)
+        self.check(END + 13 * hour)
+        [text] = self.alerted()
+        self.assertIn("run 'strava-soundtrack auth' again", text)
+
+    def test_alert_for_songs_and_garmin(self):
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        lib = self.use_garmin(a=self.garmin_activity(7, START + 4000))
+        self.config["alerts"]["url"] = f"{base}/alert/topic"
+        self.srv.listens = [listen(START + 10, "One")]
+        for n in range(20):  # not being on Garmin is no fault
+            self.check(END + 700 + n * 1800)
+        self.assertEqual(self.alerted(), [])
+        self.add_activity(2, START + 40000)
+        lib.error = lib.GarminConnectAuthenticationError("x")
+        self.srv.listens.append(listen(START + 40010, "Two"))
+        for n in range(4):
+            self.check(START + 44300 + n * 1800)
+        [text] = self.alerted()
+        self.assertIn("Garmin isn't working", text)
+        self.config["listenbrainz"]["api_base"] = base + "/api/nothing"
+        self.add_activity(3, START + 80000)
+        for n in range(8):
+            self.check(START + 84300 + n * 3600)
+        [text] = self.alerted()
+        self.assertIn("Adding songs isn't working", text)
+
+    def test_alert_command(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.cli("test-alert")[0], 1)
+        self.assertIn("ALERTS_URL", err.getvalue())
+        sent = []
+        with mock.patch.dict(os.environ, ALERTS_URL="https://discord.com/api/webhooks/1/x"), \
+                mock.patch.object(app, "http", lambda *a, **kw: sent.append(kw)):
+            self.assertEqual(self.cli("test-alert")[0], 0)
+        self.assertIn("This is a test", json.loads(sent[0]["body"])["content"])
+
+    def backfill(self, *args):
+        with mock.patch.object(app.time, "sleep") as self.slept, \
+                mock.patch.object(app.time, "time", return_value=START + 100 * 86400):
+            return self.cli("backfill", *args)
+
+    def test_backfill(self):
+        lib = self.use_garmin(a=self.garmin_activity(7, START, activityName="Running",
+                              distance=5000, activityType={"typeKey": "running"}))
+        day = 86400
+        self.srv.activities.clear()
+        self.add_activity(1, START, description="Felt good")
+        self.add_activity(2, START + day, description="Songs:\n9:00 one - A\n9:10 TWO - B")
+        self.add_activity(3, START + 2 * day)
+        self.add_activity(4, START + 3 * day)  # outside the range
+        self.add_activity(5, START + 99 * day)  # the service handles it
+        for activity in self.srv.activities.values():
+            activity["distance"] = 5000
+        self.srv.listens = [listen(START + d * day + s, t) for d in (0, 1, 3, 99)
+                            for s, t in ((10, "One"), (300, "Two"))]
+        before = json.dumps(self.srv.activities)
+        code, out = self.backfill("2027-01-15", "2027-01-17", "--dry-run", "--titles")
+        self.assertEqual((code, json.dumps(self.srv.activities)), (0, before))
+        self.assertIn("2027-01-15 Morning Run: would add 2 song(s), new title would be 'Running: ", out)
+        self.assertIn("2027-01-16 Morning Run: already has a song list", out)
+        self.assertIn("2027-01-17 Morning Run: no songs", out)
+        self.assertNotIn("2027-01-18", out)
+
+        out = self.backfill("2027-01-15", "2027-01-17")[1]
+        self.assertIn("2027-01-15 Morning Run: added 2 song(s), added on Garmin", out)
+        songs = f"{HEADER}\n1. Artist – One\n2. Artist – Two"
+        self.assertEqual(self.description(1), f"Felt good\n\n{songs}")
+        self.assertEqual(lib.activities[7]["description"], songs)
+        self.assertEqual(len(self.puts()), 1)
+        self.assertEqual(app.State(self.dir).data["activities"], {})  # nothing is kept
+
+        out = self.backfill("2027-01-15", "--titles")[1]  # again, now with titles
+        self.assertIn("already has a song list, renamed to 'Running: ", out)
+        self.assertIn("Garmin already has a song list, renamed on Garmin", out)
+        self.assertEqual(self.srv.activities[1]["name"], lib.activities[7]["activityName"])
+        self.assertIn("Leaving 1 recent", self.backfill("2027-04-24")[1])
+
+    def test_backfill_waits_when_limited(self):
+        self.srv.listens = [listen(START + 10, "One")]
+        real = app.Strava.activity
+        failures = iter([True, False])
+
+        def activity(strava, id):
+            if next(failures, False):
+                raise app.RateLimited("slow down", 429)
+            return real(strava, id)
+
+        with mock.patch.object(app.Strava, "activity", activity):
+            out = self.backfill("2027-01-15")[1]
+        self.assertIn("Limit reached", out)
+        self.assertIn("added 1 song(s)", out)
+        with mock.patch.object(app.Strava, "activity", side_effect=app.RateLimited("no", 429)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.backfill("2027-01-15")[0], 1)
+        self.assertIn("run this again tomorrow", err.getvalue())
 
     def test_nothing_is_kept_over_a_week(self):
         self.srv.listens = [listen(START + 10, "One")]
@@ -573,7 +758,7 @@ class Titles(unittest.TestCase):
     def test_songs(self):
         def title(*songs, used=(), **changes):
             activity = {"id": 1, "sport_type": "Run", **DETAILS, "distance": 4000, **changes}
-            return app.make_title(activity, "km", [("A", s) for s in songs], used)
+            return app.make_title(activity, "km", [app.Song("A", s) for s in songs], used)
 
         self.assertEqual(title("Decode", "Way Away", "Murder on the Run"), ("Way Away (4.0 km)", "Way Away"))
         self.assertEqual(title("Holiday / Boulevard"), ("Holiday (4.0 km)", "Holiday"))
@@ -582,6 +767,19 @@ class Titles(unittest.TestCase):
         self.assertEqual(title("Way Away", distance=5000, best_efforts=[
             {"name": "5K", "distance": 5000, "pr_rank": 1}])[0], "River Trail, Hilly 5K PR")
         self.assertEqual(title("Way Away", distance=0), (None, None))
+
+    def test_speed_text(self):
+        for sport, speed, units, text in (
+            ("Run", 1609.344 / 574, "mi", "9:34 /mi"), ("TrailRun", 1000 / 359.7, "km", "6:00 /km"),
+            ("GravelRide", 7, "km", "25.2 km/h"), ("Ride", 7, "mi", "15.7 mph"),
+            ("Swim", 1, "km", None), (None, 1, "km", None),
+        ):
+            self.assertEqual(app.speed_text({"sport_type": sport}, speed, units), text)
+
+    def test_fastest_song_is_preferred(self):
+        songs = [app.Song("A", t) for t in ("Way Out", "Way In", "Way There")]
+        for seed in range(9):
+            self.assertEqual(app.pick_song(songs, seed, fastest="Way In (Live)"), "Way In")
 
     def test_sport_label(self):
         for sport, label in (("Run", "Running"), ("TrailRun", "Trail Running"), ("Hike", "Hiking"),
@@ -693,7 +891,7 @@ class Config(unittest.TestCase):
 
 class Songs(unittest.TestCase):
     def titles(self, *listens):
-        return [t for _, t in app.songs_during(map(app.parse_listenbrainz, listens), START, END)]
+        return [s.title for s in app.songs_during(map(app.parse_listenbrainz, listens), START, END)]
 
     def test_song_playing_at_start(self):
         self.assertEqual(self.titles(listen(START - 60, "A", duration_ms=200_000)), ["A"])
@@ -747,7 +945,7 @@ class Songs(unittest.TestCase):
 
     def test_max_songs(self):
         config = {"format": {"header": "H", "line": "{n} {title}", "max_songs": 1}}
-        self.assertEqual(app.build_block(config, [("x", "A"), ("x", "B")]), "H\n1 A\n…and 1 more")
+        self.assertEqual(app.build_block(config, [app.Song("x", "A"), app.Song("x", "B")]), "H\n1 A\n…and 1 more")
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
@@ -43,6 +43,8 @@ CARRY_OVER = 3600
 # The same track logged twice within this many seconds is a double submission
 # (e.g. two scrobblers running), not a repeat play.
 DUPLICATE_GAP = 30
+# How long a song can last if its length isn't known.
+MAX_SONG = 600
 LISTENS_PER_PAGE = 100
 # Far more than anyone needs; stops a broken server from keeping us here forever.
 MAX_PAGES = 500
@@ -93,6 +95,11 @@ DEFAULTS = {
         "header": "🎵 Songs from this activity:",
         "line": "{n}. {artist} – {title}",
         "max_songs": 100,
+        "pace": False,
+    },
+    "alerts": {
+        "url": "",
+        "token": "",
     },
 }
 
@@ -204,6 +211,8 @@ def load_config(path):
         raise ConfigError("poll_minutes must be at least 1")
     if config["titles"]["units"] not in ("km", "mi"):
         raise ConfigError("units must be km or mi")
+    if config["alerts"]["url"] and not config["alerts"]["url"].startswith(("https://", "http://")):
+        raise ConfigError(f"{setting('alerts', 'url')} should start with https://")
     try:
         config["format"]["line"].format(n=1, artist="a", title="t")
     except (KeyError, ValueError, IndexError) as e:
@@ -216,7 +225,7 @@ class State:
 
     def __init__(self, directory):
         self.path = Path(directory) / "state.json"
-        self.data = {"tokens": None, "since": None, "activities": {}}
+        self.data = {"tokens": None, "since": None, "activities": {}, "problems": {}}
         if self.path.exists():
             self.data.update(json.loads(self.path.read_text()))
 
@@ -256,11 +265,11 @@ class SameServerRedirects(urllib.request.HTTPRedirectHandler):
 opener = urllib.request.build_opener(SameServerRedirects)
 
 
-def http_json(method, url, *, query=None, form=None, headers=None):
+def http(method, url, *, query=None, form=None, body=None, headers=None):
     host = urllib.parse.urlsplit(url).netloc
     if query:
         url += "?" + urllib.parse.urlencode(query)
-    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    data = urllib.parse.urlencode(form).encode() if form is not None else body
     request = urllib.request.Request(
         url,
         data=data,
@@ -269,13 +278,22 @@ def http_json(method, url, *, query=None, form=None, headers=None):
     )
     try:
         with opener.open(request, timeout=30) as response:
-            return json.load(response)
+            return response.read()
     except urllib.error.HTTPError as e:
         body = e.read(500).decode("utf-8", "replace").strip()
         message = f"{host} answered HTTP {e.code}: {body}"
         raise (RateLimited if e.code == 429 else ApiError)(message, e.code) from e
-    except (OSError, ValueError) as e:  # network trouble, timeouts, invalid JSON
+    except (OSError, ValueError) as e:  # network trouble, timeouts
         raise ApiError(f"request to {host} failed: {e}") from e
+
+
+def http_json(method, url, **kwargs):
+    answer = http(method, url, **kwargs)
+    try:
+        return json.loads(answer)
+    except ValueError as e:
+        host = urllib.parse.urlsplit(url).netloc
+        raise ApiError(f"{host} gave an answer that isn't JSON: {e}") from e
 
 
 class Strava:
@@ -341,6 +359,21 @@ class Strava:
             "GET", "/athlete/activities", query={"after": int(after), "per_page": per_page}
         )
 
+    def activities_between(self, after, before):
+        found = []
+        for page in range(1, MAX_PAGES + 1):
+            query = {"after": int(after), "before": int(before), "page": page, "per_page": 200}
+            rows = self._call("GET", "/athlete/activities", query=query)
+            found += rows
+            if not rows:  # a page can be short without being the last
+                break
+        return found
+
+    def streams(self, activity_id):
+        """Second-by-second measurements."""
+        query = {"keys": "time,distance,moving", "key_by_type": "true"}
+        return self._call("GET", f"/activities/{activity_id}/streams", query=query)
+
     def latest_activity(self):
         found = self._call("GET", "/athlete/activities", query={"per_page": 1})
         return found[0] if found else None
@@ -353,6 +386,11 @@ class Strava:
 
     def set_name(self, activity_id, name):
         self._call("PUT", f"/activities/{activity_id}", form={"name": name})
+
+
+class NoGarminMatch(ApiError):
+    def __init__(self):
+        super().__init__("no Garmin activity with the same start time")
 
 
 class Garmin:
@@ -456,6 +494,13 @@ class Listen(NamedTuple):
     seconds: float  # how long it played, or 0 if unknown
     artist: str
     title: str
+
+
+class Song(NamedTuple):
+    artist: str
+    title: str
+    begin: float = 0  # the part of the activity it was heard in
+    finish: float = 0
 
 
 def fetch_listens(config, start, end):
@@ -629,7 +674,7 @@ SOURCES = (
 
 
 def songs_during(listens, start, end):
-    """(artist, title) for each listen (sorted oldest first) heard in [start, end)."""
+    """A Song for each listen (sorted oldest first) heard in [start, end)."""
     unique, last_seen = [], {}
     for listen in listens:
         song = (one_line(listen.artist), one_line(listen.title))
@@ -643,28 +688,35 @@ def songs_during(listens, start, end):
     for i, (at, seconds, song) in enumerate(unique):
         if at >= end:
             break
-        if at < start:
-            # Still playing at the start? It stopped when the next song began.
-            stopped = at + seconds
-            if i + 1 < len(unique):
-                stopped = min(stopped, unique[i + 1][0])
-            if stopped - start < MIN_OVERLAP:
-                continue
-        songs.append(song)
+        # It stopped when the next song began, if not before.
+        next_at = unique[i + 1][0] if i + 1 < len(unique) else end
+        if at < start and min(at + seconds, next_at) - start < MIN_OVERLAP:
+            continue
+        finish = min(at + (seconds or MAX_SONG), next_at, end)
+        songs.append(Song(*song, max(at, start), finish))
     return songs
 
 
-def build_block(config, songs):
+def build_block(config, songs, notes=()):
+    """The list of songs. `notes` has something to add after each one."""
     fmt = config["format"]
     limit = fmt["max_songs"] if fmt["max_songs"] > 0 else len(songs)
     lines = [fmt["header"]]
     lines += [
-        fmt["line"].format(n=n, artist=artist, title=title)
-        for n, (artist, title) in enumerate(songs[:limit], 1)
+        fmt["line"].format(n=n, artist=song.artist, title=song.title)
+        + (notes[n - 1] if notes else "")
+        for n, song in enumerate(songs[:limit], 1)
     ]
     if len(songs) > limit:
         lines.append(f"…and {len(songs) - limit} more")
     return "\n".join(lines)
+
+
+def already_listed(description, header, songs):
+    """Whether a description has these songs, added by this program or another one."""
+    description = (description or "").casefold()
+    found = sum(song.title.casefold() in description for song in songs)
+    return header.casefold() in description or (found >= 2 and found * 2 >= len(songs))
 
 
 def merge_description(description, old_block, new_block, header):
@@ -730,6 +782,68 @@ def sport_label(activity):
     return " ".join([*kind, sport]).replace("E Bike", "E-Bike")
 
 
+def speed_text(activity, speed, units):
+    """'9:34 /mi' or, for rides, '15.2 mph'. None for sports where neither makes sense."""
+    sport = (sport_words(activity) or [""])[-1]
+    unit = 1609.344 if units == "mi" else 1000
+    if sport == "Ride":
+        return f"{speed * 3600 / unit:.1f} {'mph' if units == 'mi' else 'km/h'}"
+    if sport in ("Run", "Walk", "Hike"):
+        minutes, seconds = divmod(round(unit / speed), 60)
+        return f"{minutes}:{seconds:02} /{units}"
+    return None
+
+
+def song_speeds(streams, start, songs):
+    """Average speed while moving during each song, or None where there's too little to tell."""
+    times, metres, moving = (
+        (streams.get(key) or {}).get("data") or [] for key in ("time", "distance", "moving")
+    )
+    moving = moving or [True] * len(times)
+    steps = [
+        (start + times[i], times[i] - times[i - 1], metres[i] - metres[i - 1])
+        for i in range(1, min(len(times), len(metres), len(moving)))
+        if moving[i] and times[i] - times[i - 1] <= 30  # longer gaps are pauses
+    ]
+    speeds = []
+    for song in songs:
+        during = [(t, m) for at, t, m in steps if song.begin < at <= song.finish]
+        seconds, distance = sum(t for t, _ in during), sum(m for _, m in during)
+        speeds.append(distance / seconds if seconds >= 30 and distance >= 20 else None)
+    return speeds
+
+
+def paced_block(config, strava, activity, songs, entry):
+    """(song list for Strava, title of the fastest song if known).
+
+    Garmin gets the plain list: Strava doesn't allow passing its data on.
+    """
+    plain, units = build_block(config, songs), config["titles"]["units"]
+    if not config["format"]["pace"] or entry.get("edited") or not speed_text(activity, 1, units):
+        return plain, None
+    if (entry.get("paced") or [None])[0] == plain:
+        return entry["paced"][1], None  # same songs as last time, so don't ask Strava again
+    try:
+        streams = strava.streams(activity["id"])
+    except (RateLimited, AuthError):
+        raise
+    except ApiError as e:
+        if e.status != 404:
+            log.warning("%s: no pace for the songs yet: %s", name_of(activity), e)
+            return plain, None
+        streams = {}  # typed in by hand, so nothing was measured
+    speeds = song_speeds(streams, activity_window(activity)[0], songs)
+    known = [s for s in speeds if s]
+    best = speeds.index(max(known)) if len(known) >= 3 else None
+    notes = [
+        (f" ({speed_text(activity, s, units)})" if s else "") + (" ⚡" if i == best else "")
+        for i, s in enumerate(speeds)
+    ]
+    block = build_block(config, songs, notes)
+    entry["paced"] = [plain, block]
+    return block, None if best is None else songs[best].title
+
+
 def has_default_title(activity):
     """Whether the name is one that Strava makes up, like 'Morning Run'."""
     time_of_day, _, sport = one_line(activity.get("name") or "").casefold().partition(" ")
@@ -778,16 +892,17 @@ def garmin_title(match, units, song):
     return f"{sport}: {song} ({distance_text(metres, units)})"
 
 
-def pick_song(songs, seed, used=()):
+def pick_song(songs, seed, used=(), fastest=None):
     """The title that suits an activity best, avoiding recently used ones."""
+    fastest = plain_name(fastest, 45)
 
     def rank(title):
         words = set(re.findall(r"[a-z]+", title.casefold().replace("'", "").replace("’", "")))
         score = 2 * len(words & FITTING_WORDS) + len(words & NICE_WORDS)
         # Among equals, the seed makes a choice that varies but can be repeated.
-        return min(score, 4), zlib.crc32(f"{seed} {title}".encode())
+        return min(score, 4) + (title == fastest), zlib.crc32(f"{seed} {title}".encode())
 
-    titles = {plain_name(title, 45) for _, title in songs} - {None}
+    titles = {plain_name(song.title, 45) for song in songs} - {None}
     fresh = [t for t in titles if t not in used and not UNFIT_TITLE.search(t)]
     return max(fresh, key=rank, default=None)
 
@@ -848,7 +963,7 @@ def facts_title(activity, units):
     return f"{place}, {title}" if place else title
 
 
-def make_title(activity, units, songs, used=()):
+def make_title(activity, units, songs, used=(), fastest=None):
     """(title, song it came from). Either can be None."""
     metres = activity.get("distance") or 0
     big_record = any(
@@ -861,23 +976,77 @@ def make_title(activity, units, songs, used=()):
             return title, None
     if metres < 100:
         return None, None
-    song = pick_song(songs, activity["id"], used)
+    song = pick_song(songs, activity["id"], used, fastest)
     name = song or place_name(activity)
     if name:
         return f"{name} ({distance_text(metres, units)})", song
     return facts_title(activity, units), None
 
 
-def new_title(config, strava, activity, songs, state):
+def title_for(config, details, songs, used, fastest=None):
+    """(title, song), or (None, None) if it no longer has one that Strava made up."""
+    if not has_default_title(details):
+        return None, None
+    title, song = make_title(details, config["titles"]["units"], songs, used, fastest)
+    return title and f"{sport_label(details)}: {title}", song
+
+
+def new_title(config, strava, activity, songs, state, fastest=None):
     """(title, song) for an activity; no title means leave it as it is."""
     if not config["titles"]["enabled"] or not has_default_title(activity):
         return None, None
-    details = strava.activity(activity["id"])
-    if not has_default_title(details):  # renamed since it was listed
-        return None, None
+    details = strava.activity(activity["id"])  # it may have been renamed since it was listed
     used = {e.get("title_song") for e in state.data["activities"].values()}
-    title, song = make_title(details, config["titles"]["units"], songs, used)
-    return title and f"{sport_label(details)}: {title}", song
+    return title_for(config, details, songs, used, fastest)
+
+
+# --- alerts ------------------------------------------------------------------
+
+
+def send_alert(config, text):
+    """Send a message to ntfy or Discord. True if it was accepted."""
+    url, token = config["alerts"]["url"], config["alerts"]["token"]
+    text = one_line(text)[:1000]
+    if urllib.parse.urlsplit(url).hostname in ("discord.com", "discordapp.com"):
+        body = json.dumps(
+            {"content": f"strava-soundtrack: {text}", "allowed_mentions": {"parse": []}}
+        )
+        headers = {"Content-Type": "application/json"}
+    else:
+        body = text
+        headers = {"Content-Type": "text/plain; charset=utf-8", "Title": "strava-soundtrack"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    try:
+        http("POST", url, body=body.encode(), headers=headers)
+    except ApiError as e:
+        log.warning("alert not sent: %s", e)
+        return False
+    return True
+
+
+def report_problem(config, state, what, error, now):
+    """Send one alert if `what` keeps failing. Short troubles fix themselves."""
+    if not config["alerts"]["url"]:
+        return
+    problem = state.data["problems"].get(what)
+    if not problem or (not problem["alerted"] and now - problem["last"] > 2 * 3600):
+        problem = state.data["problems"][what] = {"since": now, "alerted": False}
+    problem["last"] = now
+    patience = 6 * 3600
+    if isinstance(error, AuthError):  # needs you, though Garmin's can be a false alarm
+        patience = 3600 if what == "Garmin" else 0
+    if not problem["alerted"] and now - problem["since"] >= patience:
+        problem["alerted"] = send_alert(config, f"{what} isn't working: {error}")
+    state.save()
+
+
+def report_working(config, state, what):
+    problem = state.data["problems"].pop(what, None)
+    if problem:
+        state.save()
+        if problem["alerted"] and config["alerts"]["url"]:
+            send_alert(config, f"{what} is working again.")
 
 
 # --- processing --------------------------------------------------------------
@@ -888,9 +1057,11 @@ def activity_window(activity):
     return start, start + int(activity["elapsed_time"])
 
 
-def activity_songs(config, activity):
+def activity_songs(config, activity, listens=None):
     start, end = activity_window(activity)
-    return songs_during(fetch_listens(config, start, end), start, end)
+    if listens is None:
+        listens = fetch_listens(config, start, end)
+    return songs_during([l for l in listens if start - CARRY_OVER <= l.at < end], start, end)
 
 
 def name_of(activity):
@@ -929,7 +1100,7 @@ def sync_garmin(config, garmin, activity, entry, block):
     if "id" not in record:
         match = garmin.find(activity_window(activity)[0])
         if not match:
-            raise ApiError("no Garmin activity with the same start time")
+            raise NoGarminMatch
         record["id"] = match["activityId"]
     return sync(
         f"{name_of(activity)} on Garmin",
@@ -949,13 +1120,34 @@ def title_garmin(config, garmin, activity, entry):
         return None
     match = garmin.find(activity_window(activity)[0])
     if not match:
-        raise ApiError("no Garmin activity with the same start time")
+        raise NoGarminMatch
     title = garmin_title(match, config["titles"]["units"], song)
     if title:
         garmin.set_name(match["activityId"], title)
         log.info("%s on Garmin: renamed to '%s'", name_of(activity), title)
     record["titled"] = True
     return title
+
+
+def listed_since(config, state, now):
+    """Activities that started after this are handled by the service."""
+    # Never touch activities from before the service was set up.
+    lookback = min(config["service"]["lookback_days"], MAX_KEEP_DAYS) * 86400
+    return max(state.data["since"], now - lookback)
+
+
+def check(config, state, now=None):
+    """Poll, and alert if it keeps going wrong."""
+    now = now or time.time()
+    try:
+        poll(config, state, now)
+    except Exception as e:
+        expected = isinstance(e, ApiError)
+        error = e if expected else f"{type(e).__name__}: {e}"
+        report_problem(config, state, "Strava" if expected else "The program", error, now)
+        raise
+    report_working(config, state, "Strava")
+    report_working(config, state, "The program")
 
 
 def poll(config, state, now=None):
@@ -968,9 +1160,8 @@ def poll(config, state, now=None):
         state.save()
     entries = state.data["activities"]
 
-    # Never touch activities from before the service was set up.
-    after = max(state.data["since"], now - min(svc["lookback_days"], MAX_KEEP_DAYS) * 86400)
-    activities = strava.activities(after)
+    activities = strava.activities(listed_since(config, state, now))
+    results = {}  # the last error, or None if it worked, for "Adding songs" and "Garmin"
     log.debug("checked Strava: %d recent activities", len(activities))
     for activity in activities:
         if svc["sport_types"] and activity.get("sport_type") not in svc["sport_types"]:
@@ -993,6 +1184,7 @@ def poll(config, state, now=None):
         try:
             songs = activity_songs(config, activity)
             count, block = len(songs), build_block(config, songs) if songs else None
+            fastest = None
             log.log(
                 logging.DEBUG if count == entry.get("songs") else logging.INFO,
                 "%s: %s",
@@ -1000,8 +1192,9 @@ def poll(config, state, now=None):
                 f"{count} song(s) found" if count else "no songs found yet",
             )
             entry["songs"] = count
-            if block:
-                sync_strava(config, strava, activity, entry, block)
+            if songs:
+                paced, fastest = paced_block(config, strava, activity, songs, entry)
+                sync_strava(config, strava, activity, entry, paced)
                 state.save()
             last_check = now >= entry["first_seen"] + svc["recheck_hours"] * 3600
             if (
@@ -1009,7 +1202,7 @@ def poll(config, state, now=None):
                 and not entry.get("titled")
                 and (songs or now >= end + TITLE_WAIT or last_check)
             ):
-                title, song = new_title(config, strava, activity, songs, state)
+                title, song = new_title(config, strava, activity, songs, state, fastest)
                 if title:
                     strava.set_name(activity["id"], title)
                     log.info("%s on Strava: renamed to '%s'", name, title)
@@ -1020,13 +1213,20 @@ def poll(config, state, now=None):
             raise
         except ApiError as e:
             log.warning("%s: %s; will retry", name, e)
+            results["Adding songs"] = e
             continue
+        results.setdefault("Adding songs", None)
         if block and garmin:
             try:
                 sync_garmin(config, garmin, activity, entry, block)
                 title_garmin(config, garmin, activity, entry)
+                results.setdefault("Garmin", None)
             except ApiError as e:
                 log.warning("%s: not added to Garmin: %s", name, e)
+                if isinstance(e, NoGarminMatch):
+                    results.setdefault("Garmin", None)  # not recorded there, but it works
+                else:
+                    results["Garmin"] = e
                 if isinstance(e, (AuthError, RateLimited)):
                     garmin = None  # no point trying the others this time
         # Phones often submit listens late, so keep checking for a while.
@@ -1041,6 +1241,12 @@ def poll(config, state, now=None):
     for key in [k for k, e in entries.items() if e["first_seen"] < keep_after]:
         del entries[key]
     state.save()
+
+    for what, error in results.items():
+        if error:
+            report_problem(config, state, what, error, now)
+        else:
+            report_working(config, state, what)
 
 
 # --- commands ----------------------------------------------------------------
@@ -1062,7 +1268,7 @@ def cmd_run(config, state_dir, args):
         delay = interval
         try:
             with locked_state(state_dir) as state:
-                poll(config, state)
+                check(config, state)
         except RateLimited as e:
             # Strava's short-term limit resets every 15 minutes.
             delay = max(interval, 15 * 60)
@@ -1120,8 +1326,16 @@ def cmd_process(config, state_dir, args):
             return
         print(one_line(f"{activity['name']} ({activity['start_date']}, id {activity['id']})") + "\n")
         songs = activity_songs(config, activity)
-        block = build_block(config, songs) if songs else None
-        title, song = new_title(config, strava, activity, songs, state)
+        key, now = str(activity["id"]), int(time.time())
+        entry = state.data["activities"].get(key) or {
+            "start": activity_window(activity)[0],
+            "first_seen": now,
+            "next_check": 0,
+        }
+        block = fastest = None
+        if songs:
+            block, fastest = paced_block(config, strava, activity, songs, entry)
+        title, song = new_title(config, strava, activity, songs, state, fastest)
         if title:
             print(f"New title: {title}\n")
         if args.dry_run:
@@ -1140,16 +1354,9 @@ def cmd_process(config, state_dir, args):
             return
         if title:
             strava.set_name(activity["id"], title)
-        key = str(activity["id"])
         if not block:
             print("No songs found.")
             return
-        now = int(time.time())
-        entry = state.data["activities"].get(key) or {
-            "start": activity_window(activity)[0],
-            "first_seen": now,
-            "next_check": 0,
-        }
         state.data["activities"][key] = entry
         if title:
             entry.update(titled=True, title_song=song)
@@ -1158,13 +1365,140 @@ def cmd_process(config, state_dir, args):
             print("Strava:", "description updated." if changed else "no change made.")
             if garmin:
                 state.save()
-                changed = sync_garmin(config, garmin, activity, entry, block)
+                changed = sync_garmin(config, garmin, activity, entry, build_block(config, songs))
                 print("Garmin:", "notes updated." if changed else "no change made.")
                 renamed = title_garmin(config, garmin, activity, entry)
                 if renamed:
                     print(f"Garmin: renamed to {renamed}")
         finally:
             state.save()
+
+
+def backfill_garmin(config, garmin, activity, songs, song, args):
+    match = garmin.find(activity_window(activity)[0])
+    if not match:
+        return ["not on Garmin"]
+    id, header, done = match["activityId"], config["format"]["header"], []
+    description = garmin.description(id)
+    if already_listed(description, header, songs):
+        done.append("Garmin already has a song list")
+    elif args.dry_run:
+        done.append("would add them on Garmin")
+    else:
+        block = build_block(config, songs)
+        garmin.set_description(id, merge_description(description, None, block, header))
+        done.append("added on Garmin")
+    new = song and garmin_title(match, config["titles"]["units"], song)
+    if new and not args.dry_run:
+        garmin.set_name(id, new)
+        done.append("renamed on Garmin")
+    return done
+
+
+def backfill_strava(config, strava, activity, songs, args, used):
+    """(what was done, song used for a new title)"""
+    header, id = config["format"]["header"], activity["id"]
+    song, fastest, done = None, None, []
+    details = strava.activity(id)
+    if already_listed(details.get("description"), header, songs):
+        done.append("already has a song list")
+    elif args.dry_run:
+        done.append(f"would add {len(songs)} song(s)")
+    else:
+        block, fastest = paced_block(config, strava, activity, songs, {})
+        strava.set_description(
+            id, merge_description(details.get("description"), None, block, header)
+        )
+        done.append(f"added {len(songs)} song(s)")
+    if args.titles:
+        start = activity_window(activity)[0]
+        recent = {s for at, s in used if abs(start - at) < 7 * 86400}
+        title, song = title_for(config, details, songs, recent, fastest)
+        if title:
+            if not args.dry_run:
+                strava.set_name(id, title)
+            done.append(f"{'new title would be' if args.dry_run else 'renamed to'} '{title}'")
+            used.append((start, song))
+    return done, song
+
+
+def cmd_backfill(config, state_dir, args):
+    log.setLevel(logging.WARNING)  # the results are printed instead
+    first, last = args.first, args.last or args.first
+    if last < first:
+        raise ConfigError("the last day is before the first")
+    midnight = datetime(first.year, first.month, first.day, tzinfo=timezone.utc).timestamp()
+    with locked_state(state_dir) as state:
+        # Days are in the activity's own timezone, so ask for one more on each side.
+        found = Strava(config, state).activities_between(
+            midnight - 86400, midnight + ((last - first).days + 2) * 86400
+        )
+        recent = listed_since(config, state, time.time())
+    sports = config["service"]["sport_types"]
+    found = [
+        a
+        for a in found
+        if first.isoformat() <= a["start_date_local"][:10] <= last.isoformat()
+        and (not sports or a.get("sport_type") in sports)
+    ]
+    activities = sorted((a for a in found if activity_window(a)[0] <= recent), key=activity_window)
+    if len(activities) < len(found):
+        print(f"Leaving {len(found) - len(activities)} recent one(s) to the service.")
+    if not activities:
+        print("Nothing to do.")
+        return
+    # Looked up once for all of them.
+    windows = [activity_window(a) for a in activities]
+    listens = fetch_listens(config, windows[0][0], max(end for _, end in windows))
+    garmin = Garmin(state_dir) if config["garmin"]["enabled"] else None
+    used, pauses = [], 0
+    for activity in activities:
+        label = f"{activity['start_date_local'][:10]} {one_line(activity['name'])}"
+        songs, song = activity_songs(config, activity, listens), None
+        done = [] if songs else ["no songs"]
+        while songs:
+            try:
+                # Locked one at a time, so the service can carry on in between.
+                with locked_state(state_dir) as state:
+                    strava = Strava(config, state)
+                    done, song = backfill_strava(config, strava, activity, songs, args, used)
+                pauses = 0
+            except RateLimited as e:
+                pauses += 1
+                if pauses > 2:
+                    raise ApiError(
+                        f"still being limited, so today's allowance may be used up ({e}); run "
+                        "this again tomorrow, and what is done already will be skipped"
+                    ) from e
+                wait = 905 - time.time() % 900  # limits reset every quarter of an hour
+                print(f"Limit reached; carrying on in {wait / 60:.0f} minutes.", flush=True)
+                time.sleep(wait)
+                continue
+            except AuthError:
+                raise
+            except ApiError as e:
+                done = [f"failed: {e}"]
+            break
+        if songs and garmin:
+            try:
+                with locked_state(state_dir):
+                    done += backfill_garmin(config, garmin, activity, songs, song, args)
+            except ApiError as e:
+                done.append(f"Garmin failed: {e}")
+                if isinstance(e, (AuthError, RateLimited)):
+                    done.append("so not trying it for the rest")
+                    garmin = None
+        print(f"{label}: {', '.join(done)}", flush=True)
+        time.sleep(1)
+    print("\nDry run: nothing was changed." if args.dry_run else "\nDone.")
+
+
+def cmd_test_alert(config, state_dir, args):
+    if not config["alerts"]["url"]:
+        raise ConfigError("set 'url' in [alerts] or ALERTS_URL first")
+    if not send_alert(config, "This is a test. Alerts are working."):
+        raise ApiError("the alert was not accepted; see above")
+    print("Sent. Check that it arrived.")
 
 
 def cmd_garmin_auth(config, state_dir, args):
@@ -1211,6 +1545,15 @@ def main(argv=None):
     process.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
     process.add_argument("--dry-run", action="store_true", help="show the songs, change nothing")
     process.set_defaults(func=cmd_process)
+    backfill = commands.add_parser("backfill", help="add songs to older activities")
+    backfill.add_argument("first", type=date.fromisoformat, help="first day, like 2026-10-01")
+    backfill.add_argument(
+        "last", type=date.fromisoformat, nargs="?", help="last day (default: the same)"
+    )
+    backfill.add_argument("--titles", action="store_true", help="also replace Strava's own titles")
+    backfill.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
+    backfill.set_defaults(func=cmd_backfill)
+    commands.add_parser("test-alert", help="send a test alert").set_defaults(func=cmd_test_alert)
     args = parser.parse_args(argv)
 
     logging.basicConfig(
