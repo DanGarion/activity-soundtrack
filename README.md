@@ -292,31 +292,23 @@ when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
 ### Possible future updates
 
-Ideas, not promises.
+Ideas, not promises. First in line:
 
-More places to get songs from:
+- Share an activity and its top songs on Bluesky
+- Share it on WordPress, as a post for each activity or a weekly one
+- Get songs from [Koito](https://github.com/gabehf/Koito)
 
-- [Koito](https://github.com/gabehf/Koito)
-- [multi-scrobbler](https://github.com/FoxxMD/multi-scrobbler)
-- Plex, through [Tautulli](https://tautulli.com)
-- Spotify, without a scrobbler
-- Last.fm, for those with a Pro subscription
-- [Libre.fm](https://libre.fm)
+Maybe later:
 
-Places to share an activity and its songs:
-
-- Bluesky
-- Mastodon
-- WordPress, as a post for each activity or a weekly one
-- Threads
-
-Strava doesn't allow passing its data on, so these posts would be made from the songs
-and Garmin's own data.
-
-And:
-
+- Share on Mastodon or Threads
+- Get songs from [multi-scrobbler](https://github.com/FoxxMD/multi-scrobbler), Plex (through
+  [Tautulli](https://tautulli.com)), Spotify, Last.fm (for those with a Pro subscription) or
+  [Libre.fm](https://libre.fm)
 - An image for ARM, such as for a Raspberry Pi
 - A regular "still running" signal, for services like Uptime Kuma
+
+Strava doesn't allow passing its data on, so shared posts would be made from the songs
+and Garmin's own data.
 
 ## License
 
