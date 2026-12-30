@@ -310,8 +310,8 @@ class EndToEnd(unittest.TestCase):
         self.config["titles"].update(enabled=True, units="mi")
         with self.assertLogs("strava-soundtrack") as caught:
             self.poll(END + 3000)
-        self.assertEqual(self.srv.activities[1]["name"], "Way Away (6.2 mi)")
-        self.assertIn("'Morning Run' on Strava: renamed to 'Way Away (6.2 mi)'",
+        self.assertEqual(self.srv.activities[1]["name"], "Running: Way Away (6.2 mi)")
+        self.assertIn("'Morning Run' on Strava: renamed to 'Running: Way Away (6.2 mi)'",
                       [r.getMessage() for r in caught.records])
         # Changing it back is respected, your own titles are never touched, and a song
         # is not used again soon.
@@ -321,7 +321,7 @@ class EndToEnd(unittest.TestCase):
             self.srv.activities[id].update(DETAILS, name=name)
         self.poll(END + 6000)
         self.assertEqual([self.srv.activities[i]["name"] for i in (1, 2, 3)],
-                         ["Morning Run", "Morning Run with Sam", "Dull (6.2 mi)"])
+                         ["Morning Run", "Morning Run with Sam", "Running: Dull (6.2 mi)"])
 
     def test_title_waits_for_songs(self):
         self.srv.activities[1].update(DETAILS)
@@ -330,7 +330,7 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 9000)
         self.assertEqual(self.srv.activities[1]["name"], "Morning Run")
         self.poll(END + 3 * 3600)
-        self.assertEqual(self.srv.activities[1]["name"], "River Trail (10 km)")
+        self.assertEqual(self.srv.activities[1]["name"], "Running: River Trail (10 km)")
 
     def test_title_from_command(self):
         self.srv.activities[1].update(DETAILS)
@@ -339,7 +339,7 @@ class EndToEnd(unittest.TestCase):
         for songs in ([], [listen(START + 10, "Way Away")]):
             self.srv.listens = songs
             self.srv.activities[1]["name"] = "Morning Run"
-            title = "Way Away (10 km)" if songs else "River Trail (10 km)"
+            title = "Running: Way Away (10 km)" if songs else "Running: River Trail (10 km)"
             for extra, name in ((["--dry-run"], "Morning Run"), ([], title)):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
@@ -445,6 +445,9 @@ class EndToEnd(unittest.TestCase):
             def get_activity(self, id):
                 return lib.activities[int(id)]
 
+            def set_activity_name(self, id, text):
+                lib.activities[int(id)]["activityName"] = text
+
             def set_activity_description(self, id, text):
                 lib.activities[int(id)]["description"] = text
 
@@ -484,6 +487,27 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 12000)
         self.assertEqual(lib.activities[7]["description"], "mine too")
         self.assertNotIn("description", lib.activities[8])
+
+    def test_garmin_titles(self):
+        lib = self.use_garmin(a=self.garmin_activity(
+            7, START, activityName="Oslo Trail Running", locationName="Oslo", distance=5100.0,
+            activityType={"typeKey": "trail_running"}))
+        self.srv.activities[1].update(DETAILS)
+        self.srv.listens = [listen(START + 10, "Way Away")]
+        self.config_path.write_text(self.config_path.read_text() + "[titles]\nenabled = true\n")
+        self.config = app.load_config(self.config_path)
+        out = self.cli("process", "--dry-run")[1]
+        self.assertIn("Garmin: new title: Trail Running: Way Away (5.1 km)", out)
+        self.assertEqual(lib.activities[7]["activityName"], "Oslo Trail Running")
+        lib.error = KeyError("x")
+        self.poll()  # Garmin's trouble doesn't stop Strava, and is tried again
+        self.assertEqual(self.srv.activities[1]["name"], "Running: Way Away (10 km)")
+        lib.error = None
+        self.poll(END + 3000)
+        self.assertEqual(lib.activities[7]["activityName"], "Trail Running: Way Away (5.1 km)")
+        lib.activities[7]["activityName"] = "Oslo Trail Running"
+        self.poll(END + 6000)
+        self.assertEqual(lib.activities[7]["activityName"], "Oslo Trail Running")
 
     def test_garmin_trouble_does_not_affect_strava(self):
         lib = self.use_garmin(a=self.garmin_activity(7, START))
@@ -554,10 +578,28 @@ class Titles(unittest.TestCase):
         self.assertEqual(title("Decode", "Way Away", "Murder on the Run"), ("Way Away (4.0 km)", "Way Away"))
         self.assertEqual(title("Holiday / Boulevard"), ("Holiday (4.0 km)", "Holiday"))
         self.assertEqual(title("Way Away", used={"Way Away"}), ("River Trail (4.0 km)", None))
-        self.assertEqual(title("Way Away", workout_type=1), ("River Trail: Hilly 4.0 km Race, 2 PRs", None))
+        self.assertEqual(title("Way Away", workout_type=1), ("River Trail, Hilly 4.0 km Race, 2 PRs", None))
         self.assertEqual(title("Way Away", distance=5000, best_efforts=[
-            {"name": "5K", "distance": 5000, "pr_rank": 1}])[0], "River Trail: Hilly 5K PR")
+            {"name": "5K", "distance": 5000, "pr_rank": 1}])[0], "River Trail, Hilly 5K PR")
         self.assertEqual(title("Way Away", distance=0), (None, None))
+
+    def test_sport_label(self):
+        for sport, label in (("Run", "Running"), ("TrailRun", "Trail Running"), ("Hike", "Hiking"),
+                             ("EBikeRide", "E-Bike Riding"), ("Rowing", "Rowing")):
+            self.assertEqual(app.sport_label({"sport_type": sport}), label)
+
+    def test_garmin_default_titles(self):
+        for name, place, kind, ok in (
+            ("Oslo Running", "Oslo", "running", True), ("Running", None, "running", True),
+            ("Oslo Running", "Oslo, Norway", "running", True),
+            ("Oslo Road Cycling", "Oslo", "road_biking", True),
+            ("Oslo Running", "Oslo", "trail_running", True),
+            ("Oslo - Tempo", "Oslo", "running", False), ("Fun Running", "Oslo", "running", False),
+            ("Fun Running", None, "running", False), (None, None, None, False),
+        ):
+            title = app.garmin_title({"activityName": name, "locationName": place, "distance": 5000,
+                                      "activityType": {"typeKey": kind}}, "km", "One")
+            self.assertIs(title is not None, ok, name)
 
     def test_places(self):
         for name, expected in (
@@ -571,26 +613,26 @@ class Titles(unittest.TestCase):
         plain = {"segment_efforts": [], "pr_count": 0, "total_elevation_gain": 5}
         five = {"name": "5K", "distance": 5000, "pr_rank": 1}
         for changes, expected in (
-            ({}, "River Trail: Hilly 10K, 2 PRs"),
-            ({"pr_count": 1, "sport_type": "TrailRun"}, "River Trail: Hilly Trail 10K, 1 PR"),
+            ({}, "River Trail, Hilly 10K, 2 PRs"),
+            ({"pr_count": 1, "sport_type": "TrailRun"}, "River Trail, Hilly 10K, 1 PR"),
             ({"best_efforts": [five, {"name": "400m", "distance": 400, "pr_rank": 1}]},
-             "River Trail: Hilly 10K, 5K PR"),
+             "River Trail, Hilly 10K, 5K PR"),
             ({**plain, "distance": 5010, "best_efforts": [five],
               "start_date_local": "2027-01-15T21:30:00Z"}, "Late Night 5K PR"),
             ({**plain, "distance": 21150, "best_efforts": [
                 {"name": "Half-Marathon", "distance": 21097, "pr_rank": 1}]}, "Half Marathon PR"),
             ({**plain, "distance": 7420, "start_date_local": "2027-01-15T05:10:00Z"},
-             "Early 7.4 km Run"),
+             "Early 7.4 km"),
             ({**plain, "distance": 18000, "workout_type": 2}, "18 km Long Run"),
             ({**plain, "distance": 10000, "workout_type": 1}, "10K Race"),
             ({**plain, "distance": 42000, "sport_type": "Ride", "total_elevation_gain": 900},
-             "Hilly 42 km Ride"),
+             "Hilly 42 km"),
             ({**plain, "distance": 7420}, None),
             ({"distance": 0, "sport_type": "WeightTraining"}, None),
             ({**plain, "segment_efforts": [{"name": "x" * 40, "distance": 5}], "distance": 7000}, None),
         ):
             self.assertEqual(self.title(**changes), expected)
-        self.assertEqual(self.title("mi", distance=7420, pr_count=0), "River Trail: Hilly 4.6 mi Run")
+        self.assertEqual(self.title("mi", distance=7420, pr_count=0), "River Trail, Hilly 4.6 mi")
 
     def test_default_titles(self):
         for sport, name, expected in (

@@ -436,6 +436,9 @@ class Garmin:
     def set_description(self, activity_id, description):
         self._call(lambda api: api.set_activity_description(str(activity_id), description))
 
+    def set_name(self, activity_id, name):
+        self._call(lambda api: api.set_activity_name(str(activity_id), name))
+
 
 def utc_timestamp(text):
     """Unix seconds for an ISO time that is in UTC unless it says otherwise."""
@@ -718,6 +721,15 @@ def sport_words(activity):
     return re.findall(r"[A-Z][a-z]*", sport)
 
 
+def sport_label(activity):
+    """'TrailRun' as 'Trail Running'."""
+    *kind, sport = sport_words(activity)
+    sport = {
+        "Run": "Running", "Ride": "Riding", "Walk": "Walking", "Hike": "Hiking", "Swim": "Swimming"
+    }.get(sport, sport)
+    return " ".join([*kind, sport]).replace("E Bike", "E-Bike")
+
+
 def has_default_title(activity):
     """Whether the name is one that Strava makes up, like 'Morning Run'."""
     time_of_day, _, sport = one_line(activity.get("name") or "").casefold().partition(" ")
@@ -745,6 +757,25 @@ def place_name(activity):
         if name and not DULL_PLACE.search(name):
             return re.sub(r" (CW|CCW|clockwise|counterclockwise)$", "", name, flags=re.IGNORECASE)
     return None
+
+
+def garmin_title(match, units, song):
+    """A title for a Garmin activity, or None if it no longer has one that Garmin made up.
+
+    Garmin's are the sport, usually after the place: 'Oslo Running'. Only Garmin's own
+    data is used, as Strava doesn't allow passing its data on.
+    """
+    sport = ((match.get("activityType") or {}).get("typeKey") or "").replace("_", " ").title()
+    metres = match.get("distance") or 0
+    if not sport or metres < 100:
+        return None
+    name = one_line(match.get("activityName") or "").casefold()
+    place = one_line(match.get("locationName") or "").casefold()
+    sports = {sport.casefold(), sport.casefold().replace("biking", "cycling")}
+    sports |= {s.split()[-1] for s in sports}
+    if name not in {f"{p} {s}".strip() for p in ("", place, place.split(",")[0]) for s in sports}:
+        return None
+    return f"{sport}: {song} ({distance_text(metres, units)})"
 
 
 def pick_song(songs, seed, used=()):
@@ -806,20 +837,15 @@ def facts_title(activity, units):
     if not (traits or kind or race or place or record):
         return None
 
-    if race:
-        traits.append(race)
-    else:
-        traits.append(distance_text(metres, units))
-    if race and not kind:
-        traits[-1:] = words[:-1] + [race]  # "Trail 10K"
-    else:
-        traits.append(kind or " ".join(words))
+    traits.append(race or distance_text(metres, units))
+    if kind:
+        traits.append(kind)
     title = " ".join(traits)
     if record and record.casefold() == f"{race} PR".casefold():
         title += " PR"
     elif record:
         title += f", {record}"
-    return f"{place}: {title}" if place else title
+    return f"{place}, {title}" if place else title
 
 
 def make_title(activity, units, songs, used=()):
@@ -850,7 +876,8 @@ def new_title(config, strava, activity, songs, state):
     if not has_default_title(details):  # renamed since it was listed
         return None, None
     used = {e.get("title_song") for e in state.data["activities"].values()}
-    return make_title(details, config["titles"]["units"], songs, used)
+    title, song = make_title(details, config["titles"]["units"], songs, used)
+    return title and f"{sport_label(details)}: {title}", song
 
 
 # --- processing --------------------------------------------------------------
@@ -912,6 +939,23 @@ def sync_garmin(config, garmin, activity, entry, block):
         lambda: garmin.description(record["id"]),
         lambda text: garmin.set_description(record["id"], text),
     )
+
+
+def title_garmin(config, garmin, activity, entry):
+    """Give the Garmin activity a title from the same song, once. The title if changed."""
+    record = entry.setdefault("garmin", {})
+    song = entry.get("title_song")
+    if not config["titles"]["enabled"] or not song or record.get("titled"):
+        return None
+    match = garmin.find(activity_window(activity)[0])
+    if not match:
+        raise ApiError("no Garmin activity with the same start time")
+    title = garmin_title(match, config["titles"]["units"], song)
+    if title:
+        garmin.set_name(match["activityId"], title)
+        log.info("%s on Garmin: renamed to '%s'", name_of(activity), title)
+    record["titled"] = True
+    return title
 
 
 def poll(config, state, now=None):
@@ -980,6 +1024,7 @@ def poll(config, state, now=None):
         if block and garmin:
             try:
                 sync_garmin(config, garmin, activity, entry, block)
+                title_garmin(config, garmin, activity, entry)
             except ApiError as e:
                 log.warning("%s: not added to Garmin: %s", name, e)
                 if isinstance(e, (AuthError, RateLimited)):
@@ -1088,6 +1133,9 @@ def cmd_process(config, state_dir, args):
                     if match
                     else "\nGarmin: no activity with the same start time"
                 )
+                if match and song:
+                    new = garmin_title(match, config["titles"]["units"], song)
+                    print(f"Garmin: new title: {new}" if new else "Garmin: keeps its title")
             print("\nDry run: nothing was changed.")
             return
         if title:
@@ -1112,6 +1160,9 @@ def cmd_process(config, state_dir, args):
                 state.save()
                 changed = sync_garmin(config, garmin, activity, entry, block)
                 print("Garmin:", "notes updated." if changed else "no change made.")
+                renamed = title_garmin(config, garmin, activity, entry)
+                if renamed:
+                    print(f"Garmin: renamed to {renamed}")
         finally:
             state.save()
 

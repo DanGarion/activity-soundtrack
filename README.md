@@ -109,17 +109,21 @@ secret in the file if that matters to you.
 
 ## New titles (optional)
 
-Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with the name of
-a song you played, such as `Way Away (3.2 mi)`. Song titles with words that suit a
+Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with the sport
+and a song you played, such as `Running: Way Away (3.2 mi)`. Song titles with words that suit a
 workout are preferred, and the same one isn't used twice in a week.
 
 - **A race, or a personal record over 5K or more,** gets a title about that instead:
-  `River Trail: Hilly 10K Race`.
+  `Running: River Trail, Hilly 10K Race`.
 - **Without music,** after waiting 3 hours for songs to arrive, it's named after a
-  segment you passed: `Oak Ridge (4.6 mi)`.
+  segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
 
 The titles are put together by fixed rules. No AI is involved, as Strava's API policy
 doesn't allow it.
+
+With [Garmin Connect notes](#garmin-connect-notes-optional) on, the same song is used
+there too, if the activity still has Garmin's own title, such as "Oslo Running".
+Titles without a song are only for Strava.
 
 Each activity is renamed once at most, and only if it still has one of Strava's own
 English titles. If nothing stands out, the title stays. A segment's name can give away
