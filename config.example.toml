@@ -38,6 +38,13 @@ enabled = false
 # "km" or "mi", also used for the pace in the song list.
 units = "km"
 
+# How titles with a song look. {song} is needed; {sport} and {distance} are optional.
+# style = "{sport}: {song} ({distance})"
+# Songs with these words are preferred, and names with these words are never used.
+# Words or phrases, in any case. Example: ["run", "good morning"]
+# prefer = []
+# avoid = []
+
 [service]
 # How often to look for new activities.
 # poll_minutes = 5

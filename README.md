@@ -103,6 +103,7 @@ in both, the variable wins.
 | teal.fm handle | `handle` under `[tealfm]` | `TEALFM_HANDLE` |
 | Garmin notes | `enabled` under `[garmin]` | `GARMIN_ENABLED` |
 | New titles | `enabled` under `[titles]` | `TITLES_ENABLED` |
+| Style of new titles | `style` under `[titles]` | `TITLES_STYLE` |
 | Units, `km` or `mi` | `units` under `[titles]` | `TITLES_UNITS` |
 | Pace for each song | `pace` under `[format]` | `FORMAT_PACE` |
 | Alerts | `url` under `[alerts]` | `ALERTS_URL` |
@@ -152,6 +153,16 @@ list the songs, even from another program, are left alone. Add `--titles` to als
 Strava's own titles, by the same [rules](#new-titles-optional). Strava allows about 25 activities every 15 minutes, so a long period
 takes a while; if it's interrupted, run it again.
 
+To take the songs off again, use `undo` with the same days, and look at the plan first
+here too:
+
+    docker exec strava-soundtrack strava-soundtrack undo 2026-10-01 2026-10-31 --dry-run
+
+It only removes lists in the current `header` and `line` format that you haven't edited,
+and keeps the rest of the text. Add `--titles` to also turn this program's titles back
+into ones like "Morning Run". Those are made from the start time, so they can differ a
+little from the original.
+
 ## New titles (optional)
 
 Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with the sport
@@ -162,6 +173,11 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
   `Running: River Trail, Hilly 10K Race`.
 - **Without music,** after waiting 3 hours for songs to arrive, it's named after a
   segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
+
+To change how they look, set `style` under `[titles]`, such as `"🎵 {song} ({distance})"`.
+It can use `{song}`, `{sport}` and `{distance}`, and applies to titles with a song. Set
+`prefer` and `avoid` to lists of your own words: songs with the first are chosen when
+possible, and songs and segments with the second never are.
 
 The titles are put together by fixed rules. No AI is involved, as Strava's API policy
 doesn't allow it.
@@ -209,9 +225,10 @@ Garmin fails, Strava is unaffected and Garmin is retried for 24 hours.
 
 ## If something stops working
 
-- **Strava:** its API is due to move to a new address in 2027. Watch
-  <https://developers.strava.com/docs/changelog/>, then set `api_base` under
-  `[strava]` in the config.
+- **Strava:** its API gets a new address, `https://api-v3.strava.com`, from January 4,
+  2027. A new version will use it once it's been tested. If the old one stops working
+  before that, set `api_base` under `[strava]`, or `STRAVA_API_BASE`, to the address in
+  [Strava's changelog](https://developers.strava.com/docs/changelog/).
 - **Garmin login errors:** run `garmin-auth` again.
 - **Other Garmin errors:** Garmin has probably changed something. Look for a newer
   [garminconnect](https://github.com/cyberjunky/python-garminconnect/releases) and
@@ -264,10 +281,6 @@ when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
     python3 -m unittest -v
     docker build -t ghcr.io/dangarion/strava-soundtrack .
-
-### Possible future updates
-
-- A setting for the style of new titles, and your own words to prefer or avoid.
 
 ## License
 

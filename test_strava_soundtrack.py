@@ -55,7 +55,7 @@ class Fake(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
-        form = {k: v[0] for k, v in parse_qs(raw).items()}
+        form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
         srv.calls.append((self.command, url.path))
 
         if url.path == "/oauth/token":
@@ -472,10 +472,10 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(self.cli("test-alert")[0], 0)
         self.assertIn("This is a test", json.loads(sent[0]["body"])["content"])
 
-    def backfill(self, *args):
+    def backfill(self, *args, command="backfill"):
         with mock.patch.object(app.time, "sleep") as self.slept, \
                 mock.patch.object(app.time, "time", return_value=START + 100 * 86400):
-            return self.cli("backfill", *args)
+            return self.cli(command, *args)
 
     def test_backfill(self):
         lib = self.use_garmin(a=self.garmin_activity(7, START, activityName="Running",
@@ -520,6 +520,53 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.srv.activities[3]["name"], "Running: River Trail (10 km)")
         self.assertIsNone(self.description(3))
         self.assertIn("Leaving 1 recent", self.backfill("2027-04-24")[1])
+
+    def test_undo(self):
+        self.use_pace()
+        lib = self.use_garmin(a=self.garmin_activity(
+            7, START, activityName="Oslo Running", locationName="Oslo, Norway", distance=5000,
+            activityType={"typeKey": "running"}, description="Mine"))
+        self.config_path.write_text(self.config_path.read_text() + "[format]\npace = true\n")
+        self.srv.activities[1].update(description="Felt good", distance=5000)
+        day = 86400
+        self.add_activity(2, START + day, description=f"{HEADER}\n1. A – B\nmine\n2. C – D")
+        self.add_activity(3, START + day + 9, description="No songs here")
+        self.srv.activities[3]["name"] = "Running: My own title"
+        before = json.dumps([self.srv.activities, lib.activities])
+        self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("One", "Two", "Three"))]
+        self.backfill("2027-01-15", "--titles")
+        self.assertIn("⚡", self.description())
+        self.assertIn("Running: ", self.srv.activities[1]["name"])
+        added = json.dumps([self.srv.activities, lib.activities])
+
+        out = self.backfill("2027-01-15", "2027-01-16", "--titles", "--dry-run", command="undo")[1]
+        self.assertIn("would remove 3 song(s), title would be 'Morning Run', "
+                      "would remove them on Garmin, Garmin title would be 'Oslo Running'", out)
+        self.assertEqual(json.dumps([self.srv.activities, lib.activities]), added)
+
+        out = self.backfill("2027-01-15", "2027-01-16", "--titles", command="undo")[1]
+        self.assertIn("the song list was edited, so it was left alone", out)
+        self.assertIn("My own title: nothing to do", out)
+        self.assertEqual(json.dumps([self.srv.activities, lib.activities]), before)
+
+    def test_undo_is_not_undone_by_the_service(self):
+        lib = self.use_garmin(a=self.garmin_activity(7, START))
+        self.config["titles"]["enabled"] = True
+        self.srv.activities[1]["distance"] = 5000
+        self.srv.listens = [listen(START + 10, "One")]
+        self.poll()
+        self.assertEqual(self.srv.activities[1]["name"], "Running: One (5.0 km)")
+        self.assertIn("removed 1 song(s)", self.backfill("2027-01-15", "--titles", command="undo")[1])
+        self.srv.listens.append(listen(START + 600, "Two"))
+        self.poll(END + 6000)
+        self.assertEqual((self.description(), self.srv.activities[1]["name"]), ("", "Morning Run"))
+        self.assertEqual(lib.activities[7]["description"], "")
+
+    def test_undo_notices_when_nothing_happened(self):
+        self.srv.listens = [listen(START + 10, "One")]
+        self.poll()
+        with mock.patch.object(app.Strava, "set_description", lambda *a: {"description": HEADER}):
+            self.assertIn("failed: Strava didn't", self.backfill("2027-01-15", command="undo")[1])
 
     def test_backfill_waits_when_limited(self):
         self.srv.listens = [listen(START + 10, "One")]
@@ -789,6 +836,37 @@ class Titles(unittest.TestCase):
         for seed in range(9):
             self.assertEqual(app.pick_song(songs, seed, fastest="Way In (Live)"), "Way In")
 
+    def test_style_and_words(self):
+        config = {"titles": {**app.DEFAULTS["titles"], "style": "🎵 {song} · {distance}",
+                             "prefer": ["plain"], "avoid": ["way away", "River"]}}
+        details = {"id": 1, "sport_type": "Run", "name": "Morning Run", **DETAILS}
+
+        def title(*songs, name="Morning Run"):
+            songs = [app.Song("A", s) for s in songs]
+            return app.title_for(config, {**details, "name": name}, songs, ())[0]
+
+        self.assertEqual(title("Run Run Run", "Plain Song"), "🎵 Plain Song · 10 km")
+        self.assertEqual(title("Way Away", "Explained"), "🎵 Explained · 10 km")
+        self.assertEqual(title("Way Away"), "Running: Long Way Round (10 km)")  # no song
+        self.assertIsNone(title("Explained", name="Mine"))
+
+    def test_our_titles(self):
+        config = {"titles": {**app.DEFAULTS["titles"], "style": "🎵 {song}"}}
+        for name, expected in (
+            ("Running: Anything (5.0 km)", True), ("Running: Anything (3.1 mi)", True),
+            ("Running: Anything (6.0 km)", False), ("Running: Anything", False),
+            ("🎵 One", True), ("🎵 Two", False), ("Morning Run", False), (None, False),
+        ):
+            self.assertIs(app.is_our_title(config, name, "Running", 5000, "1. A – One"), expected, name)
+
+    def test_default_title_made_again(self):
+        for hour, sport, expected in ((6, "Run", "Morning Run"), (12, "TrailRun", "Lunch Trail Run"),
+                                      (18, "EBikeRide", "Evening E-Bike Ride"), (23, "Run", "Night Run")):
+            activity = {"sport_type": sport, "start_date_local": f"2027-01-15T{hour:02}:00:00Z"}
+            activity["name"] = app.default_title(activity)
+            self.assertEqual(activity["name"], expected)
+            self.assertTrue(app.has_default_title(activity))
+
     def test_sport_label(self):
         for sport, label in (("Run", "Running"), ("TrailRun", "Trail Running"), ("Hike", "Hiking"),
                              ("EBikeRide", "E-Bike Riding"), ("Rowing", "Rowing")):
@@ -804,7 +882,7 @@ class Titles(unittest.TestCase):
             ("Fun Running", None, "running", False), (None, None, None, False),
         ):
             title = app.garmin_title({"activityName": name, "locationName": place, "distance": 5000,
-                                      "activityType": {"typeKey": kind}}, "km", "One")
+                                      "activityType": {"typeKey": kind}}, app.DEFAULTS["titles"], "One")
             self.assertIs(title is not None, ok, name)
 
     def test_places(self):
@@ -863,6 +941,13 @@ class Config(unittest.TestCase):
 
     ENV = {"STRAVA_CLIENT_ID": "1", "STRAVA_CLIENT_SECRET": "s", "MALOJA_URL": "http://m"}
 
+    def test_title_style(self):
+        titles = self.load(**self.ENV, TITLES_STYLE="🎵 {song}", TITLES_AVOID="a b, c")["titles"]
+        self.assertEqual((titles["style"], titles["avoid"]), ("🎵 {song}", ["a b", "c"]))
+        for style in ("{sport}", "{song} {pace}", "{song", "{}"):
+            with self.assertRaisesRegex(app.ConfigError, "style.*needs {song}"):
+                self.load(**self.ENV, TITLES_STYLE=style)
+
     def test_variables_alone(self):
         config = self.load(
             **self.ENV, GARMIN_ENABLED="True", SERVICE_POLL_MINUTES="7", TEALFM_HANDLE="",
@@ -898,6 +983,24 @@ class Config(unittest.TestCase):
 
 
 class Songs(unittest.TestCase):
+    def test_remove_block(self):
+        config = {"format": dict(app.DEFAULTS["format"])}
+        songs = [app.Song("A – x", "One"), app.Song("B", "Two (Live)"), app.Song("C", "3")]
+        for line in ("{n}. {artist} – {title}", "{title} [{artist}]", "{n} {title}: {title}"):
+            for limit in (2, 100):
+                config["format"].update(line=line, max_songs=limit)
+                block = app.build_block(config, songs, [" (9:34 /mi) ⚡", "", " (15.2 mph)"])
+                for text, left in (("{}", ""), ("Hi\n\n{}", "Hi"), ("{}\n\nBye\n", "Bye"),
+                                   ("Hi\n\n{}\nBye\n\n1. x", "Hi\n\nBye\n\n1. x")):
+                    for ends in ("\n", "\r\n"):
+                        found = app.remove_block(config, text.format(block).replace("\n", ends))
+                        self.assertEqual(found, (left, min(limit, 3)), (line, text))
+        config["format"]["line"] = app.DEFAULTS["format"]["line"]
+        self.assertEqual(app.remove_block(config, "Mine"), ("Mine", 0))
+        self.assertEqual(app.remove_block(config, None), ("", 0))
+        for edited in ("", " and more\n1. A – B", "\n2. A – B", "\n1. A – B\nx\n3. A – B"):
+            self.assertIsNone(app.remove_block(config, HEADER + edited), edited)
+
     def titles(self, *listens):
         return [s.title for s in app.songs_during(map(app.parse_listenbrainz, listens), START, END)]
 

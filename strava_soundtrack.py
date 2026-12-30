@@ -11,12 +11,14 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import itertools
 import json
 import logging
 import os
 import pwd
 import re
 import secrets
+import string
 import sys
 import time
 import tomllib
@@ -55,6 +57,8 @@ GARMIN_START_GAP = 300
 # teal.fm's record types: current, then the one used until mid-2026.
 TEAL_COLLECTIONS = ("fm.teal.feed.play", "fm.teal.alpha.feed.play")
 
+DEFAULT_STYLE = "{sport}: {song} ({distance})"
+
 DEFAULTS = {
     "strava": {
         "client_id": "",
@@ -81,6 +85,9 @@ DEFAULTS = {
     "titles": {
         "enabled": False,
         "units": "km",
+        "style": DEFAULT_STYLE,
+        "prefer": [],
+        "avoid": [],
     },
     "service": {
         "poll_minutes": 5,
@@ -217,6 +224,14 @@ def load_config(path):
         config["format"]["line"].format(n=1, artist="a", title="t")
     except (KeyError, ValueError, IndexError) as e:
         raise ConfigError("'line' may only use {n}, {artist} and {title}") from e
+    try:
+        style_ok = "songname" in song_title(config["titles"], "Run", "songname", 1)
+    except (KeyError, ValueError, IndexError):
+        style_ok = False
+    if not style_ok:
+        raise ConfigError(
+            f"{setting('titles', 'style')} needs {{song}}, and may also use {{sport}} and {{distance}}"
+        )
     return config
 
 
@@ -382,7 +397,10 @@ class Strava:
         return self._call("GET", f"/activities/{activity_id}")
 
     def set_description(self, activity_id, description):
-        self._call("PUT", f"/activities/{activity_id}", form={"description": description})
+        """The activity as it is now."""
+        return self._call(
+            "PUT", f"/activities/{activity_id}", form={"description": description}
+        )
 
     def set_name(self, activity_id, name):
         self._call("PUT", f"/activities/{activity_id}", form={"name": name})
@@ -732,6 +750,46 @@ def merge_description(description, old_block, new_block, header):
     return f"{description.rstrip()}\n\n{new_block}" if description.strip() else new_block
 
 
+def template_pattern(template, **fields):
+    """A regular expression for what str.format makes of `template`."""
+    pattern, seen = "", set()
+    for literal, field, _, _ in string.Formatter().parse(template):
+        pattern += re.escape(literal)
+        if field in seen:
+            pattern += f"(?P={field})"
+        elif field is not None:
+            pattern += f"(?P<{field}>{fields[field]})"
+            seen.add(field)
+    return pattern
+
+
+def remove_block(config, description):
+    """(description without our song list, songs removed), or None if the list was edited."""
+    text = (description or "").replace("\r\n", "\n")
+    before, header, rest = text.partition(config["format"]["header"])
+    if not header:
+        return text, 0
+    line = re.compile(
+        template_pattern(config["format"]["line"], n=r"\s*\d+", artist=".+", title=".+")
+        + r"(?: \(\S+ (?:/mi|/km|mph|km/h)\))?(?: ⚡)?\s*"
+    )
+    first, *lines = rest.split("\n")
+    count = 0
+    for text in lines:
+        match = line.fullmatch(text)
+        if not match or int(match.groupdict().get("n") or count + 1) != count + 1:
+            break
+        count += 1
+    after = lines[count:]
+    if after and re.fullmatch(r"…and \d+ more\s*", after[0]):
+        after = after[1:]
+    leftover = itertools.takewhile(str.strip, after)
+    if first.strip() or not count or any(line.fullmatch(text) for text in leftover):
+        return None
+    parts = before.rstrip(), "\n".join(after).strip("\n")
+    return "\n\n".join(part for part in parts if part.strip()), count
+
+
 # --- titles ------------------------------------------------------------------
 
 DEFAULT_TITLE_TIMES = ("morning", "lunch", "afternoon", "evening", "night")
@@ -862,24 +920,43 @@ def plain_name(text, longest):
     return text if 3 <= len(text) <= longest else None
 
 
-def place_name(activity):
+def has_any(text, phrases):
+    """Whether any of these words or phrases is in the text, ignoring case."""
+    return any(
+        re.search(rf"(?<!\w){re.escape(p.strip())}(?!\w)", text, re.IGNORECASE)
+        for p in phrases
+        if p.strip()
+    )
+
+
+def song_title(titles, sport, song, metres):
+    """A title in the style from the config."""
+    distance = distance_text(metres, titles["units"])
+    return one_line(titles["style"].format(sport=sport, song=song, distance=distance))
+
+
+def place_name(activity, avoid=()):
     """A segment's name, as the place: one with a personal record if possible, else the longest."""
     efforts = [e for e in activity.get("segment_efforts") or [] if not e.get("hidden")]
     efforts.sort(key=lambda e: (e.get("pr_rank") != 1, -(e.get("distance") or 0)))
     for effort in efforts:
         name = plain_name(effort.get("name"), 32)
-        if name and not DULL_PLACE.search(name):
+        if name and not DULL_PLACE.search(name) and not has_any(name, avoid):
             return re.sub(r" (CW|CCW|clockwise|counterclockwise)$", "", name, flags=re.IGNORECASE)
     return None
 
 
-def garmin_title(match, units, song):
+def garmin_sport(match):
+    return ((match.get("activityType") or {}).get("typeKey") or "").replace("_", " ").title()
+
+
+def garmin_title(match, titles, song):
     """A title for a Garmin activity, or None if it no longer has one that Garmin made up.
 
     Garmin's are the sport, usually after the place: 'Oslo Running'. Only Garmin's own
     data is used, as Strava doesn't allow passing its data on.
     """
-    sport = ((match.get("activityType") or {}).get("typeKey") or "").replace("_", " ").title()
+    sport = garmin_sport(match)
     metres = match.get("distance") or 0
     if not sport or metres < 100:
         return None
@@ -889,10 +966,10 @@ def garmin_title(match, units, song):
     sports |= {s.split()[-1] for s in sports}
     if name not in {f"{p} {s}".strip() for p in ("", place, place.split(",")[0]) for s in sports}:
         return None
-    return f"{sport}: {song} ({distance_text(metres, units)})"
+    return song_title(titles, sport, song, metres)
 
 
-def pick_song(songs, seed, used=(), fastest=None):
+def pick_song(songs, seed, used=(), fastest=None, prefer=(), avoid=()):
     """The title that suits an activity best, avoiding recently used ones."""
     fastest = plain_name(fastest, 45)
 
@@ -900,10 +977,12 @@ def pick_song(songs, seed, used=(), fastest=None):
         words = set(re.findall(r"[a-z]+", title.casefold().replace("'", "").replace("’", "")))
         score = 2 * len(words & FITTING_WORDS) + len(words & NICE_WORDS)
         # Among equals, the seed makes a choice that varies but can be repeated.
-        return min(score, 4) + (title == fastest), zlib.crc32(f"{seed} {title}".encode())
+        score = min(score, 4) + (title == fastest) + 10 * has_any(title, prefer)
+        return score, zlib.crc32(f"{seed} {title}".encode())
 
     titles = {plain_name(song.title, 45) for song in songs} - {None}
-    fresh = [t for t in titles if t not in used and not UNFIT_TITLE.search(t)]
+    titles = {t for t in titles if not UNFIT_TITLE.search(t) and not has_any(t, avoid)}
+    fresh = [t for t in titles if t not in used]
     return max(fresh, key=rank, default=None)
 
 
@@ -912,7 +991,7 @@ def distance_text(metres, units):
     return f"{amount:.{0 if amount >= 10 else 1}f} {units}"
 
 
-def facts_title(activity, units):
+def facts_title(activity, units, avoid=()):
     """A title from what stands out about the activity, or None if nothing does."""
     words = sport_words(activity)
     metres = activity.get("distance") or 0
@@ -927,7 +1006,7 @@ def facts_title(activity, units):
     race = next(
         (n for n, low, high in RACE_DISTANCES if sport == "Run" and low <= metres <= high), None
     )
-    place = place_name(activity)
+    place = place_name(activity, avoid)
 
     records = [
         e
@@ -963,7 +1042,7 @@ def facts_title(activity, units):
     return f"{place}, {title}" if place else title
 
 
-def make_title(activity, units, songs, used=(), fastest=None):
+def make_title(activity, units, songs, used=(), fastest=None, prefer=(), avoid=()):
     """(title, song it came from). Either can be None."""
     metres = activity.get("distance") or 0
     big_record = any(
@@ -971,24 +1050,56 @@ def make_title(activity, units, songs, used=(), fastest=None):
         for e in activity.get("best_efforts") or []
     )
     if activity.get("workout_type") in (1, 11) or big_record:  # a race comes first
-        title = facts_title(activity, units)
+        title = facts_title(activity, units, avoid)
         if title:
             return title, None
     if metres < 100:
         return None, None
-    song = pick_song(songs, activity["id"], used, fastest)
-    name = song or place_name(activity)
+    song = pick_song(songs, activity["id"], used, fastest, prefer, avoid)
+    name = song or place_name(activity, avoid)
     if name:
         return f"{name} ({distance_text(metres, units)})", song
-    return facts_title(activity, units), None
+    return facts_title(activity, units, avoid), None
 
 
 def title_for(config, details, songs, used, fastest=None):
     """(title, song), or (None, None) if it no longer has one that Strava made up."""
     if not has_default_title(details):
         return None, None
-    title, song = make_title(details, config["titles"]["units"], songs, used, fastest)
-    return title and f"{sport_label(details)}: {title}", song
+    titles, sport = config["titles"], sport_label(details)
+    title, song = make_title(
+        details, titles["units"], songs, used, fastest, titles["prefer"], titles["avoid"]
+    )
+    if song:
+        return song_title(titles, sport, song, details["distance"]), song
+    return title and f"{sport}: {title}", None
+
+
+def is_our_title(config, name, sport, metres, description):
+    """Whether this program made this title. `description` is where the songs are listed."""
+    distance = "|".join(re.escape(distance_text(metres or 0, units)) for units in ("km", "mi"))
+    for style in (DEFAULT_STYLE, config["titles"]["style"]):
+        pattern = template_pattern(style, sport=re.escape(sport), song=".+", distance=distance)
+        match = re.fullmatch(pattern, one_line(name or ""))
+        # The sport with the exact distance is clear enough. Otherwise, it must be a listed song.
+        if match and (
+            {"sport", "distance"} <= match.groupdict().keys()
+            or match["song"].casefold() in (description or "").casefold()
+        ):
+            return True
+    return False
+
+
+def default_title(activity):
+    """A title like the one Strava made up. Its exact hours aren't published."""
+    hour = datetime.fromisoformat(activity["start_date_local"]).hour
+    time_of_day = next(
+        name
+        for name, until in (("Night", 4), ("Morning", 11), ("Lunch", 14), ("Afternoon", 17),
+                            ("Evening", 21), ("Night", 24))
+        if hour < until
+    )
+    return f"{time_of_day} {' '.join(sport_words(activity))}".replace("E Bike", "E-Bike")
 
 
 def new_title(config, strava, activity, songs, state, fastest=None):
@@ -1121,7 +1232,7 @@ def title_garmin(config, garmin, activity, entry):
     match = garmin.find(activity_window(activity)[0])
     if not match:
         raise NoGarminMatch
-    title = garmin_title(match, config["titles"]["units"], song)
+    title = garmin_title(match, config["titles"], song)
     if title:
         garmin.set_name(match["activityId"], title)
         log.info("%s on Garmin: renamed to '%s'", name_of(activity), title)
@@ -1348,7 +1459,7 @@ def cmd_process(config, state_dir, args):
                     else "\nGarmin: no activity with the same start time"
                 )
                 if match and song:
-                    new = garmin_title(match, config["titles"]["units"], song)
+                    new = garmin_title(match, config["titles"], song)
                     print(f"Garmin: new title: {new}" if new else "Garmin: keeps its title")
             print("\nDry run: nothing was changed.")
             return
@@ -1388,7 +1499,7 @@ def backfill_garmin(config, garmin, activity, songs, song, args):
         block = build_block(config, songs)
         garmin.set_description(id, merge_description(description, None, block, header))
         done.append("added on Garmin")
-    new = song and garmin_title(match, config["titles"]["units"], song)
+    new = song and garmin_title(match, config["titles"], song)
     if new and not args.dry_run:
         garmin.set_name(id, new)
         done.append("renamed on Garmin")
@@ -1424,7 +1535,67 @@ def backfill_strava(config, strava, activity, songs, args, used):
     return done, song
 
 
-def cmd_backfill(config, state_dir, args):
+def undo_strava(config, strava, state, activity, args):
+    id, done = activity["id"], []
+    details = strava.activity(id)
+    removed = remove_block(config, details.get("description"))
+    if not removed:
+        done.append("the song list was edited, so it was left alone")
+    elif removed[1]:
+        if args.dry_run:
+            done.append(f"would remove {removed[1]} song(s)")
+        else:
+            now = strava.set_description(id, removed[0])
+            if config["format"]["header"] in (now.get("description") or ""):
+                raise ApiError("Strava didn't remove the song list")
+            done.append(f"removed {removed[1]} song(s)")
+    if args.titles and (
+        is_our_title(config, details["name"], sport_label(details), details.get("distance"),
+                     details.get("description"))
+        or details["name"] == f"{sport_label(details)}: "
+        f"{facts_title(details, config['titles']['units'], config['titles']['avoid'])}"
+    ):
+        title = default_title(details)
+        if not args.dry_run:
+            strava.set_name(id, title)
+        done.append(f"{'title would be' if args.dry_run else 'renamed to'} '{title}'")
+    entry = state.data["activities"].get(str(id))
+    if entry and done and not args.dry_run:  # so the service doesn't do it all again
+        entry.update(edited=True, titled=True)
+        entry.setdefault("garmin", {}).update(edited=True, titled=True)
+        state.save()
+    return done, None
+
+
+def undo_garmin(config, garmin, activity, args):
+    match = garmin.find(activity_window(activity)[0])
+    if not match:
+        return []
+    id, done = match["activityId"], []
+    description = garmin.description(id)
+    removed = remove_block(config, description)
+    if not removed:
+        done.append("the list on Garmin was edited, so it was left alone")
+    elif removed[1]:
+        if not args.dry_run:
+            garmin.set_description(id, removed[0])
+            if config["format"]["header"] in (garmin.description(id) or ""):
+                raise ApiError("the song list is still there")
+        done.append("would remove them on Garmin" if args.dry_run else "removed on Garmin")
+    sport = garmin_sport(match)
+    if args.titles and is_our_title(
+        config, match.get("activityName"), sport, match.get("distance"), description
+    ):
+        place = one_line(match.get("locationName") or "").split(",")[0]
+        title = f"{place} {sport.replace('Biking', 'Cycling')}".strip()
+        if not args.dry_run:
+            garmin.set_name(id, title)
+        done.append(f"{'Garmin title would be' if args.dry_run else 'renamed on Garmin to'} '{title}'")
+    return done
+
+
+def activities_in(config, state_dir, args):
+    """The activities from the first to the last day that was asked for."""
     log.setLevel(logging.WARNING)  # the results are printed instead
     first, last = args.first, args.last or args.first
     if last < first:
@@ -1435,36 +1606,29 @@ def cmd_backfill(config, state_dir, args):
         found = Strava(config, state).activities_between(
             midnight - 86400, midnight + ((last - first).days + 2) * 86400
         )
-        recent = listed_since(config, state, time.time())
-    sports = config["service"]["sport_types"]
-    found = [
-        a
-        for a in found
-        if first.isoformat() <= a["start_date_local"][:10] <= last.isoformat()
-        and (not sports or a.get("sport_type") in sports)
-    ]
-    activities = sorted((a for a in found if activity_window(a)[0] <= recent), key=activity_window)
-    if len(activities) < len(found):
-        print(f"Leaving {len(found) - len(activities)} recent one(s) to the service.")
+    days = first.isoformat(), last.isoformat()
+    found = [a for a in found if days[0] <= a["start_date_local"][:10] <= days[1]]
+    return sorted(found, key=activity_window)
+
+
+def one_by_one(config, state_dir, args, activities, on_strava, on_garmin):
+    """Change many activities, slowly enough for Strava, and print what was done.
+
+    on_strava(strava, state, activity) returns (what was done, something for on_garmin).
+    """
     if not activities:
         print("Nothing to do.")
         return
-    # Looked up once for all of them.
-    windows = [activity_window(a) for a in activities]
-    listens = fetch_listens(config, windows[0][0], max(end for _, end in windows))
     garmin = Garmin(state_dir) if config["garmin"]["enabled"] else None
-    used, pauses = [], 0
+    pauses = 0
     for activity in activities:
         label = f"{activity['start_date_local'][:10]} {one_line(activity['name'])}"
-        songs, song = activity_songs(config, activity, listens), None
-        done = [] if songs else ["no songs"]
-        # Without songs, a title can still come from the place.
-        while songs or (args.titles and has_default_title(activity)):
+        extra = None
+        while True:
             try:
                 # Locked one at a time, so the service can carry on in between.
                 with locked_state(state_dir) as state:
-                    strava = Strava(config, state)
-                    done, song = backfill_strava(config, strava, activity, songs, args, used)
+                    done, extra = on_strava(Strava(config, state), state, activity)
                 pauses = 0
             except RateLimited as e:
                 pauses += 1
@@ -1482,18 +1646,57 @@ def cmd_backfill(config, state_dir, args):
             except ApiError as e:
                 done = [f"failed: {e}"]
             break
-        if songs and garmin:
+        if garmin:
             try:
                 with locked_state(state_dir):
-                    done += backfill_garmin(config, garmin, activity, songs, song, args)
+                    done = done + on_garmin(garmin, activity, extra)
             except ApiError as e:
-                done.append(f"Garmin failed: {e}")
+                done = [*done, f"Garmin failed: {e}"]
                 if isinstance(e, (AuthError, RateLimited)):
                     done.append("so not trying it for the rest")
                     garmin = None
-        print(f"{label}: {', '.join(done)}", flush=True)
+        print(f"{label}: {', '.join(done) or 'nothing to do'}", flush=True)
         time.sleep(1)
     print("\nDry run: nothing was changed." if args.dry_run else "\nDone.")
+
+
+def cmd_backfill(config, state_dir, args):
+    found = activities_in(config, state_dir, args)
+    sports = config["service"]["sport_types"]
+    found = [a for a in found if not sports or a.get("sport_type") in sports]
+    recent = listed_since(config, State(state_dir), time.time())
+    activities = [a for a in found if activity_window(a)[0] <= recent]
+    if len(activities) < len(found):
+        print(f"Leaving {len(found) - len(activities)} recent one(s) to the service.")
+    listens = []
+    if activities:  # looked up once for all of them
+        windows = [activity_window(a) for a in activities]
+        listens = fetch_listens(config, windows[0][0], max(end for _, end in windows))
+    used = []
+
+    def on_strava(strava, state, activity):
+        songs = activity_songs(config, activity, listens)
+        # Without songs, a title can still come from the place.
+        if not songs and not (args.titles and has_default_title(activity)):
+            return ["no songs"], None
+        return backfill_strava(config, strava, activity, songs, args, used)
+
+    def on_garmin(garmin, activity, song):
+        songs = activity_songs(config, activity, listens)
+        return backfill_garmin(config, garmin, activity, songs, song, args) if songs else []
+
+    one_by_one(config, state_dir, args, activities, on_strava, on_garmin)
+
+
+def cmd_undo(config, state_dir, args):
+    one_by_one(
+        config,
+        state_dir,
+        args,
+        activities_in(config, state_dir, args),
+        lambda strava, state, activity: undo_strava(config, strava, state, activity, args),
+        lambda garmin, activity, _: undo_garmin(config, garmin, activity, args),
+    )
 
 
 def cmd_test_alert(config, state_dir, args):
@@ -1548,14 +1751,18 @@ def main(argv=None):
     process.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
     process.add_argument("--dry-run", action="store_true", help="show the songs, change nothing")
     process.set_defaults(func=cmd_process)
-    backfill = commands.add_parser("backfill", help="add songs to older activities")
-    backfill.add_argument("first", type=date.fromisoformat, help="first day, like 2026-10-01")
-    backfill.add_argument(
-        "last", type=date.fromisoformat, nargs="?", help="last day (default: the same)"
-    )
-    backfill.add_argument("--titles", action="store_true", help="also replace Strava's own titles")
-    backfill.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
-    backfill.set_defaults(func=cmd_backfill)
+    for name, func, summary, titles in (
+        ("backfill", cmd_backfill, "add songs to older activities", "also replace Strava's own titles"),
+        ("undo", cmd_undo, "remove song lists again", "also replace titles this program made"),
+    ):
+        command = commands.add_parser(name, help=summary)
+        command.add_argument("first", type=date.fromisoformat, help="first day, like 2026-10-01")
+        command.add_argument(
+            "last", type=date.fromisoformat, nargs="?", help="last day (default: the same)"
+        )
+        command.add_argument("--titles", action="store_true", help=titles)
+        command.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
+        command.set_defaults(func=func)
     commands.add_parser("test-alert", help="send a test alert").set_defaults(func=cmd_test_alert)
     args = parser.parse_args(argv)
 
