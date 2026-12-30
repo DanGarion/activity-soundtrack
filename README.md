@@ -6,8 +6,9 @@ and optionally to its notes on Garmin Connect:
     Easy one along the river.
 
     🎵 Songs from this activity:
-    1. Contact – Daft Punk
-    2. Never Gonna Give You Up – Rick Astley
+    1. Bleed American – Jimmy Eat World
+    2. Responsibility – MxPx
+    3. Ocean Avenue – Yellowcard
 
 If you like, it can also:
 
@@ -121,11 +122,11 @@ secret in the file if that matters to you.
 
 Turn on `pace` under `[format]` to see how fast you went during each song:
 
-    1. Contact – Daft Punk (9:34 /mi) 🥇
-    2. Never Gonna Give You Up – Rick Astley (10:12 /mi) 🥉
-    3. Decode – Paramore (10:40 /mi)
-    4. Take On Me – a-ha (9:51 /mi) 🥈
-    5. Africa – Toto (11:05 /mi) 🐢
+    1. Sweetness – Jimmy Eat World (9:34 /mi) 🥇
+    2. Chick Magnet – MxPx (10:12 /mi) 🥉
+    3. Only One – Yellowcard (10:40 /mi)
+    4. My Friends Over You – New Found Glory (9:51 /mi) 🥈
+    5. Hear You Me – Jimmy Eat World (11:05 /mi) 🐢
 
 The three fastest get a medal if at least three songs have a pace, and the slowest gets
 a 🐢 if at least five do.
