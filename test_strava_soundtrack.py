@@ -383,14 +383,14 @@ class EndToEnd(unittest.TestCase):
         self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
         self.poll()
         self.assertEqual(self.description(), "\n".join([
-            HEADER, "1. Artist – A (4:10 /km)", "2. Artist – B (3:20 /km) ⚡", "3. Artist – C (8:20 /km)"]))
+            HEADER, "1. Artist – A (4:10 /km) 🥈", "2. Artist – B (3:20 /km) 🥇", "3. Artist – C (8:20 /km) 🥉"]))
         # Strava's numbers never go to Garmin, which has none of its own here.
         self.assertTrue(lib.activities[7]["description"].endswith("1. Artist – A\n2. Artist – B\n3. Artist – C"))
         self.poll(END + 3000)
         self.assertEqual(self.streamed(), 1)  # not asked again for the same songs
         self.srv.listens.append(listen(START + 3590, "D"))  # too short to measure
         self.poll(END + 6000)
-        self.assertTrue(self.description().endswith("(8:20 /km)\n4. Artist – D"))
+        self.assertTrue(self.description().endswith("(8:20 /km) 🥉\n4. Artist – D"))
         self.assertEqual((self.streamed(), len(self.puts())), (2, 2))
 
     def test_garmin_pace(self):
@@ -411,8 +411,8 @@ class EndToEnd(unittest.TestCase):
         lib.details[7] = {"activityDetailMetrics": rows, "metricDescriptors": [
             {"metricsIndex": i, "key": k} for i, k in enumerate(keys)]}
         self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
-        expected = (f"{HEADER}\n1. Artist – A (5:33 /km)\n2. Artist – B (4:10 /km) ⚡\n"
-                    "3. Artist – C (6:40 /km)")
+        expected = (f"{HEADER}\n1. Artist – A (5:33 /km) 🥈\n2. Artist – B (4:10 /km) 🥇\n"
+                    "3. Artist – C (6:40 /km) 🥉")
         self.assertIn(expected, self.cli("process", "--dry-run")[1])
         self.poll()
         self.assertEqual(lib.activities[7]["description"], expected)
@@ -434,7 +434,7 @@ class EndToEnd(unittest.TestCase):
                 self.config["garmin"]["enabled"] = enabled
                 result = app.strava_block(self.config, app.Strava(self.config, state),
                                           self.srv.activities[1], songs, {})
-                self.assertIn("⚡", result[0])
+                self.assertIn("🥇", result[0])
                 self.assertEqual(result[1], fastest)
 
     def test_no_pace_without_measurements(self):
@@ -580,7 +580,7 @@ class EndToEnd(unittest.TestCase):
         before = json.dumps([self.srv.activities, lib.activities])
         self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("One", "Two", "Three"))]
         self.backfill("2027-01-15", "--titles")
-        self.assertIn("⚡", self.description())
+        self.assertIn("🥇", self.description())
         self.assertIn("Running: ", self.srv.activities[1]["name"])
         added = json.dumps([self.srv.activities, lib.activities])
 
@@ -879,6 +879,19 @@ class Titles(unittest.TestCase):
         ):
             self.assertEqual(app.speed_text({"sport_type": sport}, speed, units), text)
 
+    def test_medals(self):
+        def marks(*speeds):
+            songs = [app.Song("A", f"Song{i}") for i in range(len(speeds))]
+            with mock.patch.object(app, "song_speeds", return_value=list(speeds)):
+                block, fastest = app.add_pace(
+                    app.DEFAULTS, {"sport_type": "Run"}, songs, {}, lambda: ({}, 0))
+            return "".join((re.findall("[🥇🥈🥉🐢]", l) or "-")[0] for l in block.split("\n")[1:]), fastest
+
+        self.assertEqual(marks(3, 4), ("--", None))
+        self.assertEqual(marks(3, None, 4, 2), ("🥈-🥇🥉", "Song2"))
+        self.assertEqual(marks(1, 3, 4, 2), ("-🥈🥇🥉", "Song2"))
+        self.assertEqual(marks(1, 3, None, 4, 2, 1.5), ("🐢🥈-🥇🥉-", "Song3"))
+
     def test_song_speeds(self):
         def speed(*steps):  # (seconds, metres), for one song
             times, metres = [0], [0]
@@ -1054,7 +1067,7 @@ class Songs(unittest.TestCase):
         for line in ("{n}. {artist} – {title}", "{title} [{artist}]", "{n} {title}: {title}"):
             for limit in (2, 100):
                 config["format"].update(line=line, max_songs=limit)
-                block = app.build_block(config, songs, [" (9:34 /mi) ⚡", "", " (15.2 mph)"])
+                block = app.build_block(config, songs, [" (9:34 /mi) ⚡", " (9:59 /mi) 🥈", " (15.2 mph) 🐢"])
                 for text, left in (("{}", ""), ("Hi\n\n{}", "Hi"), ("{}\n\nBye\n", "Bye"),
                                    ("Hi\n\n{}\nBye\n\n1. x", "Hi\n\nBye\n\n1. x")):
                     for ends in ("\n", "\r\n"):

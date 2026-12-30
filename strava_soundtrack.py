@@ -796,7 +796,7 @@ def remove_block(config, description):
         return text, 0
     line = re.compile(
         template_pattern(config["format"]["line"], n=r"\s*\d+", artist=".+", title=".+")
-        + r"(?: \(\S+ (?:/mi|/km|mph|km/h)\))?(?: ⚡)?\s*"
+        + r"(?: \(\S+ (?:/mi|/km|mph|km/h)\))?(?: [⚡🥇🥈🥉🐢])?\s*"
     )
     first, *lines = rest.split("\n")
     count = 0
@@ -929,15 +929,17 @@ def add_pace(config, activity, songs, record, read):
             return plain, None
         streams, start = {}, 0  # typed in by hand, so nothing was measured
     speeds = song_speeds(streams, start, songs)
-    known = [s for s in speeds if s]
-    best = speeds.index(max(known)) if len(known) >= 3 else None
+    ranked = sorted((i for i, s in enumerate(speeds) if s), key=lambda i: -speeds[i])
+    marks = dict(zip(ranked, "🥇🥈🥉")) if len(ranked) >= 3 else {}
+    if len(ranked) >= 5:  # with fewer, every song would have a mark
+        marks[ranked[-1]] = "🐢"
     notes = [
-        (f" ({speed_text(activity, s, units)})" if s else "") + (" ⚡" if i == best else "")
+        (f" ({speed_text(activity, s, units)})" if s else "") + (f" {marks[i]}" if i in marks else "")
         for i, s in enumerate(speeds)
     ]
     block = build_block(config, songs, notes)
     record["paced"] = [plain, block]
-    return block, None if best is None else songs[best].title
+    return block, songs[ranked[0]].title if marks else None
 
 
 def strava_block(config, strava, activity, songs, entry):

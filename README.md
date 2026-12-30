@@ -11,7 +11,7 @@ and optionally to its notes on Garmin Connect:
 
 If you like, it can also:
 
-- [show your pace during each song](#pace-for-each-song-optional), and which was the fastest
+- [show your pace during each song](#pace-for-each-song-optional), with medals for the fastest
 - [replace titles like "Morning Run"](#new-titles-optional) with a song you played
 - [add songs to older activities](#add-songs-to-older-activities)
 - [alert you](#alerts-optional) through ntfy or Discord when something stops working
@@ -119,11 +119,16 @@ secret in the file if that matters to you.
 
 ## Pace for each song (optional)
 
-Turn on `pace` under `[format]` to see how fast you went during each song, and which one
-was the fastest:
+Turn on `pace` under `[format]` to see how fast you went during each song:
 
-    1. Daft Punk – Contact (9:34 /mi) ⚡
-    2. Rick Astley – Never Gonna Give You Up (10:12 /mi)
+    1. Daft Punk – Contact (9:34 /mi) 🥇
+    2. Rick Astley – Never Gonna Give You Up (10:12 /mi) 🥉
+    3. Paramore – Decode (10:40 /mi)
+    4. a-ha – Take On Me (9:51 /mi) 🥈
+    5. Toto – Africa (11:05 /mi) 🐢
+
+The three fastest get a medal if at least three songs have a pace, and the slowest gets
+a 🐢 if at least five do.
 
 Pauses don't count. Rides show the speed instead. It depends on when the listening
 service says a song started, so treat it as approximate. In
