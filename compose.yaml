@@ -17,6 +17,8 @@ services:
       MALOJA_URL: ${MALOJA_URL:-}
       TEALFM_HANDLE: ${TEALFM_HANDLE:-}
       GARMIN_ENABLED: ${GARMIN_ENABLED:-}
+      TITLES_ENABLED: ${TITLES_ENABLED:-}
+      TITLES_UNITS: ${TITLES_UNITS:-}
       SERVICE_LOG_EVERY_CHECK: ${SERVICE_LOG_EVERY_CHECK:-}
     volumes:
       - ${APP_DIR:-.}/config:/etc/strava-soundtrack:ro

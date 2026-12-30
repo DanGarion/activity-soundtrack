@@ -302,6 +302,46 @@ class EndToEnd(unittest.TestCase):
         for text in shown:
             self.assertNotRegex(text, r"[\x00-\x1f\x7f-\x9f]")
 
+    def test_titles(self):
+        self.srv.activities[1].update(DETAILS)
+        self.poll()
+        self.assertEqual(self.srv.activities[1]["name"], "Morning Run")  # off by default
+        self.config["titles"]["enabled"] = True
+        with self.assertLogs("strava-soundtrack") as caught:
+            self.poll(END + 3000)
+        self.assertEqual(self.srv.activities[1]["name"], "River Trail: Hilly 10K, 2 PRs")
+        self.assertIn("'Morning Run' on Strava: renamed to 'River Trail: Hilly 10K, 2 PRs'",
+                      caught.records[0].getMessage())
+        # Changing it back is respected, and your own titles are never touched.
+        self.srv.activities[1]["name"] = "Morning Run"
+        self.add_activity(2)
+        self.srv.activities[2].update(DETAILS, name="Morning Run with Sam")
+        self.poll(END + 6000)
+        self.assertEqual(self.srv.activities[1]["name"], "Morning Run")
+        self.assertEqual(self.srv.activities[2]["name"], "Morning Run with Sam")
+
+    def test_title_from_command(self):
+        self.srv.activities[1].update(DETAILS)
+        self.config_path.write_text(self.config_path.read_text() + "[titles]\nenabled = true\n")
+        command = ["--config", str(self.config_path), "--state-dir", str(self.dir), "process"]
+        for extra, name in ((["--dry-run"], "Morning Run"), ([], "River Trail: Hilly 10K, 2 PRs")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                app.main(command + extra)
+            self.assertIn("New title: River Trail: Hilly 10K, 2 PRs", out.getvalue())
+            self.assertEqual(self.srv.activities[1]["name"], name)
+
+    def test_nothing_is_kept_over_a_week(self):
+        self.srv.listens = [listen(START + 10, "One")]
+        self.config["service"]["lookback_days"] = 30
+        self.poll()
+        self.assertIn("1", app.State(self.dir).data["activities"])
+        before = self.description()
+        self.poll(END + 700 + 8 * 86400)
+        self.poll(END + 800 + 8 * 86400)
+        self.assertEqual(app.State(self.dir).data["activities"], {})
+        self.assertEqual(self.description(), before)
+
     def test_tealfm(self):
         base = f"http://127.0.0.1:{self.srv.server_port}"
         self.config_path.write_text(
@@ -474,6 +514,56 @@ class EndToEnd(unittest.TestCase):
             with mock.patch("builtins.input", return_value=back.format("bad", "activity:read_all")):
                 self.assertEqual(self.cli("auth")[0], 1)
         self.assertEqual(app.State(self.dir).data["tokens"]["access_token"], "a1")
+
+
+DETAILS = {
+    "distance": 10050.0, "total_elevation_gain": 180.0, "pr_count": 2,
+    "start_date_local": "2027-01-15T08:00:00Z",
+    "segment_efforts": [
+        {"name": "Long Way Round", "distance": 3000, "pr_rank": None},
+        {"name": "River Trail (north) [2 mi]", "distance": 900, "pr_rank": 1},
+        {"name": "Secret", "distance": 9000, "pr_rank": 1, "hidden": True}],
+}
+
+
+class Titles(unittest.TestCase):
+    def title(self, units="km", **changes):
+        return app.make_title({"sport_type": "Run", **DETAILS, **changes}, units)
+
+    def test_titles(self):
+        plain = {"segment_efforts": [], "pr_count": 0, "total_elevation_gain": 5}
+        five = {"name": "5K", "distance": 5000, "pr_rank": 1}
+        for changes, expected in (
+            ({}, "River Trail: Hilly 10K, 2 PRs"),
+            ({"pr_count": 1, "sport_type": "TrailRun"}, "River Trail: Hilly Trail 10K, 1 PR"),
+            ({"best_efforts": [five, {"name": "400m", "distance": 400, "pr_rank": 1}]},
+             "River Trail: Hilly 10K, 5K PR"),
+            ({**plain, "distance": 5010, "best_efforts": [five],
+              "start_date_local": "2027-01-15T21:30:00Z"}, "Late Night 5K PR"),
+            ({**plain, "distance": 21150, "best_efforts": [
+                {"name": "Half-Marathon", "distance": 21097, "pr_rank": 1}]}, "Half Marathon PR"),
+            ({**plain, "distance": 7420, "start_date_local": "2027-01-15T05:10:00Z"},
+             "Early 7.4 km Run"),
+            ({**plain, "distance": 18000, "workout_type": 2}, "18 km Long Run"),
+            ({**plain, "distance": 10000, "workout_type": 1}, "10K Race"),
+            ({**plain, "distance": 42000, "sport_type": "Ride", "total_elevation_gain": 900},
+             "Hilly 42 km Ride"),
+            ({**plain, "distance": 7420}, None),
+            ({"distance": 0, "sport_type": "WeightTraining"}, None),
+            ({**plain, "segment_efforts": [{"name": "x" * 40, "distance": 5}], "distance": 7000}, None),
+        ):
+            self.assertEqual(self.title(**changes), expected)
+        self.assertEqual(self.title("mi", distance=7420, pr_count=0), "River Trail: Hilly 4.6 mi Run")
+
+    def test_default_titles(self):
+        for sport, name, expected in (
+            ("Run", "Evening Run", True), ("TrailRun", "Morning Trail Run", True),
+            ("TrailRun", "Lunch Run", True), ("EBikeRide", "Night E-Bike Ride", True),
+            ("MountainBikeRide", "Afternoon Mountain Bike Ride", True),
+            ("Run", "Morning Rain", False), ("Run", "Morning Run!", False),
+            ("Run", "Run", False), ("Run", None, False), (None, "Morning Run", False),
+        ):
+            self.assertIs(app.has_default_title({"sport_type": sport, "name": name}), expected, name)
 
 
 class Config(unittest.TestCase):

@@ -31,6 +31,13 @@ handle = ""
 # Needs a one-time "garmin-auth" first; see the README.
 # enabled = false
 
+[titles]
+# Set to true to replace titles like "Morning Run" with ones made from the segments,
+# distance, climbing and personal records. Titles you wrote yourself are left alone.
+enabled = false
+# "km" or "mi"
+units = "km"
+
 [service]
 # How often to look for new activities.
 # poll_minutes = 5
@@ -39,7 +46,8 @@ handle = ""
 # Listens can arrive late, so the list is refreshed this often, for this long.
 # recheck_minutes = 30
 # recheck_hours = 24
-# How old an activity may be when it is uploaded and still be noticed.
+# How old an activity may be when it is uploaded and still be noticed. At most 7,
+# as Strava does not allow keeping its data for longer.
 # lookback_days = 7
 # Empty means every sport. Example: ["Run", "TrailRun", "Ride"]
 # sport_types = []

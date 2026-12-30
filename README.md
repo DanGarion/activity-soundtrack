@@ -95,6 +95,8 @@ in both, the variable wins.
 | Maloja address | `url` under `[maloja]` | `MALOJA_URL` |
 | teal.fm handle | `handle` under `[tealfm]` | `TEALFM_HANDLE` |
 | Garmin notes | `enabled` under `[garmin]` | `GARMIN_ENABLED` |
+| New titles | `enabled` under `[titles]` | `TITLES_ENABLED` |
+| Units in titles, `km` or `mi` | `units` under `[titles]` | `TITLES_UNITS` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
 [config.example.toml](config.example.toml) describes the rest. Their variables
@@ -104,6 +106,23 @@ under `environment` in `compose.yaml`. Separate lists with commas:
 
 Anyone who can manage your containers can read their variables, so keep the client
 secret in the file if that matters to you.
+
+## New titles (optional)
+
+Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with something
+more specific, such as:
+
+- `River Trail: Hilly 10K, 2 PRs`
+- `Late Night 5K PR`
+- `Oak Ridge: 7.4 km Trail Run`
+
+They are put together by fixed rules from what Strava knows about the activity: a
+segment you passed, the distance, climbing, personal records, and very early or late
+starts. No AI is involved, as Strava's API policy doesn't allow it.
+
+Each activity is renamed once at most, and only if it still has one of Strava's own
+English titles. If nothing stands out, the title stays. A segment's name can give away
+where you were, so leave this off if you hide your maps.
 
 ## Garmin Connect notes (optional)
 

@@ -45,6 +45,8 @@ DUPLICATE_GAP = 30
 LISTENS_PER_PAGE = 100
 # Far more than anyone needs; stops a broken server from keeping us here forever.
 MAX_PAGES = 500
+# Strava's API policy doesn't allow keeping its data for longer.
+MAX_KEEP_DAYS = 7
 # A Garmin activity is the same one if it started within this many seconds.
 GARMIN_START_GAP = 300
 # teal.fm's record types: current, then the one used until mid-2026.
@@ -72,6 +74,10 @@ DEFAULTS = {
     },
     "garmin": {
         "enabled": False,
+    },
+    "titles": {
+        "enabled": False,
+        "units": "km",
     },
     "service": {
         "poll_minutes": 5,
@@ -195,6 +201,8 @@ def load_config(path):
         raise ConfigError(f"set exactly one source of listens: {choices}")
     if config["service"]["poll_minutes"] < 1:
         raise ConfigError("poll_minutes must be at least 1")
+    if config["titles"]["units"] not in ("km", "mi"):
+        raise ConfigError("units must be km or mi")
     try:
         config["format"]["line"].format(n=1, artist="a", title="t")
     except (KeyError, ValueError, IndexError) as e:
@@ -341,6 +349,9 @@ class Strava:
 
     def set_description(self, activity_id, description):
         self._call("PUT", f"/activities/{activity_id}", form={"description": description})
+
+    def set_name(self, activity_id, name):
+        self._call("PUT", f"/activities/{activity_id}", form={"name": name})
 
 
 class Garmin:
@@ -665,6 +676,113 @@ def merge_description(description, old_block, new_block, header):
     return f"{description.rstrip()}\n\n{new_block}" if description.strip() else new_block
 
 
+# --- titles ------------------------------------------------------------------
+
+DEFAULT_TITLE_TIMES = ("morning", "lunch", "afternoon", "evening", "night")
+# (name, shortest, longest) in metres: GPS usually measures a little long.
+RACE_DISTANCES = (
+    ("5K", 4950, 5250),
+    ("10K", 9900, 10400),
+    ("Half Marathon", 21000, 21700),
+    ("Marathon", 42000, 43300),
+)
+
+
+def sport_words(activity):
+    """'TrailRun' as ['Trail', 'Run']."""
+    sport = activity.get("sport_type") or activity.get("type") or ""
+    return re.findall(r"[A-Z][a-z]*", sport)
+
+
+def has_default_title(activity):
+    """Whether the name is one that Strava makes up, like 'Morning Run'."""
+    time_of_day, _, sport = one_line(activity.get("name") or "").casefold().partition(" ")
+    words = [w.casefold() for w in sport_words(activity)]
+    return (
+        bool(words)
+        and time_of_day in DEFAULT_TITLE_TIMES
+        and sport.replace("-", " ") in (" ".join(words), words[-1])
+    )
+
+
+def place_name(activity):
+    """A segment's name, as the place: one with a personal record if possible, else the longest."""
+    efforts = [e for e in activity.get("segment_efforts") or [] if not e.get("hidden")]
+    efforts.sort(key=lambda e: (e.get("pr_rank") != 1, -(e.get("distance") or 0)))
+    for effort in efforts:
+        name = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", one_line(effort.get("name") or ""))
+        name = one_line(name.split(" - ")[0]).strip(" -:,.")
+        if 3 <= len(name) <= 32:
+            return name
+    return None
+
+
+def make_title(activity, units):
+    """A title from what stands out about the activity, or None if nothing does."""
+    words = sport_words(activity)
+    metres = activity.get("distance") or 0
+    if not words or metres < 1000:
+        return None
+    sport = words[-1]
+    hour = datetime.fromisoformat(activity["start_date_local"]).hour
+    climb = activity.get("total_elevation_gain") or 0
+    kind = {1: "Race", 2: "Long Run", 3: "Workout", 11: "Race", 12: "Workout"}.get(
+        activity.get("workout_type")
+    )
+    race = next(
+        (n for n, low, high in RACE_DISTANCES if sport == "Run" and low <= metres <= high), None
+    )
+    place = place_name(activity)
+
+    records = [
+        e
+        for e in activity.get("best_efforts") or []
+        if e.get("pr_rank") == 1 and (e.get("distance") or 0) >= 1000
+    ]
+    record = None
+    if records:
+        longest = max(records, key=lambda e: e["distance"])
+        record = one_line(longest["name"]).replace("-", " ")
+        record = record[:1].upper() + record[1:] + " PR"
+    elif activity.get("pr_count"):
+        record = f"{activity['pr_count']} PR{'s' if activity['pr_count'] > 1 else ''}"
+
+    traits = []
+    if hour < 6:
+        traits.append("Early")
+    elif hour >= 21:
+        traits.append("Late Night")
+    if climb >= (200 if sport == "Ride" else 100) and climb / metres >= 0.015:
+        traits.append("Hilly")
+    if not (traits or kind or race or place or record):
+        return None
+
+    if race:
+        traits.append(race)
+    else:
+        amount = metres / (1609.344 if units == "mi" else 1000)
+        traits.append(f"{amount:.{0 if amount >= 10 else 1}f} {units}")
+    if race and not kind:
+        traits[-1:] = words[:-1] + [race]  # "Trail 10K"
+    else:
+        traits.append(kind or " ".join(words))
+    title = " ".join(traits)
+    if record and record.casefold() == f"{race} PR".casefold():
+        title += " PR"
+    elif record:
+        title += f", {record}"
+    return f"{place}: {title}" if place else title
+
+
+def new_title(config, strava, activity):
+    """The title to give an activity, or None to leave it as it is."""
+    if not config["titles"]["enabled"] or not has_default_title(activity):
+        return None
+    details = strava.activity(activity["id"])
+    # It may have been renamed since it was listed.
+    return make_title(details, config["titles"]["units"]) if has_default_title(details) else None
+
+
 # --- processing --------------------------------------------------------------
 
 
@@ -738,7 +856,7 @@ def poll(config, state, now=None):
     entries = state.data["activities"]
 
     # Never touch activities from before the service was set up.
-    after = max(state.data["since"], now - svc["lookback_days"] * 86400)
+    after = max(state.data["since"], now - min(svc["lookback_days"], MAX_KEEP_DAYS) * 86400)
     activities = strava.activities(after)
     log.debug("checked Strava: %d recent activities", len(activities))
     for activity in activities:
@@ -760,6 +878,14 @@ def poll(config, state, now=None):
         if entry.get("done") or now < entry["next_check"]:
             continue
         try:
+            if not entry.get("titled"):
+                title = new_title(config, strava, activity)
+                if title:
+                    strava.set_name(activity["id"], title)
+                    log.info("%s on Strava: renamed to '%s'", name, title)
+                if config["titles"]["enabled"]:
+                    entry["titled"] = True  # only once, so your own changes stay
+                    state.save()
             count, block = activity_block(config, activity)
             log.log(
                 logging.DEBUG if count == entry.get("songs") else logging.INFO,
@@ -790,8 +916,9 @@ def poll(config, state, now=None):
             log.info("%s: finished, with %d song(s)", name, entry["songs"])
         state.save()
 
-    keep_after = now - (svc["lookback_days"] + 30) * 86400
-    for key in [k for k, e in entries.items() if e["start"] < keep_after]:
+    # By then they are too old to be listed above, so they won't be handled twice.
+    keep_after = now - MAX_KEEP_DAYS * 86400
+    for key in [k for k, e in entries.items() if e["first_seen"] < keep_after]:
         del entries[key]
     state.save()
 
@@ -804,10 +931,11 @@ def cmd_run(config, state_dir, args):
     if config["service"]["log_every_check"]:
         log.setLevel(logging.DEBUG)
     log.info(
-        "version %s started: listens from %s, adding songs to %s, checking Strava every %g min",
+        "version %s started: listens from %s, adding songs to %s%s, checking Strava every %g min",
         VERSION,
         next(section for section, key, _ in SOURCES if config[section][key]),
         "Strava and Garmin" if config["garmin"]["enabled"] else "Strava",
+        ", making titles" if config["titles"]["enabled"] else "",
         config["service"]["poll_minutes"],
     )
     while True:
@@ -871,6 +999,9 @@ def cmd_process(config, state_dir, args):
             print("No activities found.")
             return
         print(one_line(f"{activity['name']} ({activity['start_date']}, id {activity['id']})") + "\n")
+        title = new_title(config, strava, activity)
+        if title:
+            print(f"New title: {title}\n")
         if args.dry_run:
             print(activity_block(config, activity)[1] or "No songs found.")
             if garmin:
@@ -882,6 +1013,8 @@ def cmd_process(config, state_dir, args):
                 )
             print("\nDry run: nothing was changed.")
             return
+        if title:
+            strava.set_name(activity["id"], title)
         key = str(activity["id"])
         block = activity_block(config, activity)[1]
         if not block:
