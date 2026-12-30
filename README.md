@@ -290,6 +290,34 @@ when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
     python3 -m unittest -v
     docker build -t ghcr.io/dangarion/strava-soundtrack .
 
+### Possible future updates
+
+Ideas, not promises.
+
+More places to get songs from:
+
+- [Koito](https://github.com/gabehf/Koito)
+- [multi-scrobbler](https://github.com/FoxxMD/multi-scrobbler)
+- Plex, through [Tautulli](https://tautulli.com)
+- Spotify, without a scrobbler
+- Last.fm, for those with a Pro subscription
+- [Libre.fm](https://libre.fm)
+
+Places to share an activity and its songs:
+
+- Bluesky
+- Mastodon
+- WordPress, as a post for each activity or a weekly one
+- Threads
+
+Strava doesn't allow passing its data on, so these posts would be made from the songs
+and Garmin's own data.
+
+And:
+
+- An image for ARM, such as for a Raspberry Pi
+- A regular "still running" signal, for services like Uptime Kuma
+
 ## License
 
 [MIT](LICENSE)
