@@ -67,7 +67,7 @@ units = "km"
 # 0 means no limit.
 # max_songs = 100
 # Add your pace (or speed, on rides) during each song, and a ⚡ after the fastest one.
-# Only on Strava.
+# Strava and Garmin each get it from their own recording.
 # pace = false
 
 [alerts]

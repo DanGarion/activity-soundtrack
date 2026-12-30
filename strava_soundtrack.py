@@ -486,6 +486,36 @@ class Garmin:
         gap, _, activity = min(found, default=(GARMIN_START_GAP + 1, 0, None), key=lambda f: f[:2])
         return activity if gap <= GARMIN_START_GAP else None
 
+    def streams(self, match):
+        """Measurements in the same form as Strava's, with Unix seconds as the time."""
+
+        def read(api):
+            details = api.get_activity_details(str(match["activityId"]))
+            at = {d["key"]: d["metricsIndex"] for d in details.get("metricDescriptors") or []}
+            columns = [at.get(k) for k in ("directTimestamp", "sumDistance", "sumMovingDuration")]
+            if None in columns[:2]:
+                return {}
+            rows = [
+                [None if i is None else sample["metrics"][i] for i in columns]
+                for sample in details.get("activityDetailMetrics") or []
+            ]
+            rows = [r for r in rows if None not in r[:2]]
+            if not rows or not rows[-1][1]:
+                return {}
+            # Its units aren't documented, so go by the activity's own distance in metres.
+            scale = (match.get("distance") or 0) / rows[-1][1]
+            moved = [
+                before is None or None in (before[2], row[2]) or row[2] > before[2]
+                for before, row in zip([None, *rows], rows)
+            ]
+            return {
+                "time": {"data": [r[0] / 1000 for r in rows]},
+                "distance": {"data": [r[1] * scale for r in rows]},
+                "moving": {"data": moved},
+            }
+
+        return self._call(read)
+
     def description(self, activity_id):
         return self._call(lambda api: api.get_activity(str(activity_id)).get("description"))
 
@@ -792,6 +822,11 @@ def remove_block(config, description):
 
 # --- titles ------------------------------------------------------------------
 
+# Words in Garmin's names for sports, as Strava calls them.
+GARMIN_SPORTS = {
+    "Running": "Run", "Run": "Run", "Walking": "Walk", "Hiking": "Hike",
+    "Cycling": "Ride", "Biking": "Ride", "Ride": "Ride",
+}
 DEFAULT_TITLE_TIMES = ("morning", "lunch", "afternoon", "evening", "night")
 # (name, shortest, longest) in metres: GPS usually measures a little long.
 RACE_DISTANCES = (
@@ -871,26 +906,27 @@ def song_speeds(streams, start, songs):
     return speeds
 
 
-def paced_block(config, strava, activity, songs, entry):
-    """(song list for Strava, title of the fastest song if known).
+def add_pace(config, activity, songs, record, read):
+    """(song list with paces, title of the fastest song if known).
 
-    Garmin gets the plain list: Strava doesn't allow passing its data on.
+    read() returns the measurements and the time they count from. `record` keeps the
+    result, so it's only asked again when there are other songs.
     """
     plain, units = build_block(config, songs), config["titles"]["units"]
-    if not config["format"]["pace"] or entry.get("edited") or not speed_text(activity, 1, units):
+    if not speed_text(activity, 1, units):
         return plain, None
-    if (entry.get("paced") or [None])[0] == plain:
-        return entry["paced"][1], None  # same songs as last time, so don't ask Strava again
+    if (record.get("paced") or [None])[0] == plain:
+        return record["paced"][1], None
     try:
-        streams = strava.streams(activity["id"])
+        streams, start = read()
     except (RateLimited, AuthError):
         raise
     except ApiError as e:
         if e.status != 404:
             log.warning("%s: no pace for the songs yet: %s", name_of(activity), e)
             return plain, None
-        streams = {}  # typed in by hand, so nothing was measured
-    speeds = song_speeds(streams, activity_window(activity)[0], songs)
+        streams, start = {}, 0  # typed in by hand, so nothing was measured
+    speeds = song_speeds(streams, start, songs)
     known = [s for s in speeds if s]
     best = speeds.index(max(known)) if len(known) >= 3 else None
     notes = [
@@ -898,8 +934,45 @@ def paced_block(config, strava, activity, songs, entry):
         for i, s in enumerate(speeds)
     ]
     block = build_block(config, songs, notes)
-    entry["paced"] = [plain, block]
+    record["paced"] = [plain, block]
     return block, None if best is None else songs[best].title
+
+
+def strava_block(config, strava, activity, songs, entry):
+    """(song list for Strava, title of the fastest song if it may be used for a title)"""
+    if not config["format"]["pace"] or entry.get("edited"):
+        return build_block(config, songs), None
+    block, fastest = add_pace(
+        config,
+        activity,
+        songs,
+        entry,
+        lambda: (strava.streams(activity["id"]), activity_window(activity)[0]),
+    )
+    # Garmin's title uses the same song, and Strava doesn't allow passing its data on.
+    return block, None if config["garmin"]["enabled"] else fastest
+
+
+def garmin_block(config, garmin, activity, songs, record, match=None):
+    """The song list for Garmin. Any paces are from Garmin's own measurements."""
+    plain = build_block(config, songs)
+    if not config["format"]["pace"] or record.get("edited"):
+        return plain
+    if (record.get("paced") or [None])[0] == plain:
+        return record["paced"][1]
+    match = match or garmin.find(activity_window(activity)[0])
+    if not match:
+        raise NoGarminMatch
+    record["id"] = match["activityId"]
+    words = garmin_sport(match).split()
+    sport = next((kind for word, kind in GARMIN_SPORTS.items() if word in words), "")
+    return add_pace(
+        config,
+        {"sport_type": sport, "name": match.get("activityName"), "id": match["activityId"]},
+        songs,
+        record,
+        lambda: (garmin.streams(match), 0),
+    )[0]
 
 
 def has_default_title(activity):
@@ -1304,7 +1377,7 @@ def poll(config, state, now=None):
             )
             entry["songs"] = count
             if songs:
-                paced, fastest = paced_block(config, strava, activity, songs, entry)
+                paced, fastest = strava_block(config, strava, activity, songs, entry)
                 sync_strava(config, strava, activity, entry, paced)
                 state.save()
             last_check = now >= entry["first_seen"] + svc["recheck_hours"] * 3600
@@ -1329,6 +1402,8 @@ def poll(config, state, now=None):
         results.setdefault("Adding songs", None)
         if block and garmin:
             try:
+                record = entry.setdefault("garmin", {})
+                block = garmin_block(config, garmin, activity, songs, record)
                 sync_garmin(config, garmin, activity, entry, block)
                 title_garmin(config, garmin, activity, entry)
                 results.setdefault("Garmin", None)
@@ -1445,7 +1520,7 @@ def cmd_process(config, state_dir, args):
         }
         block = fastest = None
         if songs:
-            block, fastest = paced_block(config, strava, activity, songs, entry)
+            block, fastest = strava_block(config, strava, activity, songs, entry)
         title, song = new_title(config, strava, activity, songs, state, fastest)
         if title:
             print(f"New title: {title}\n")
@@ -1458,6 +1533,8 @@ def cmd_process(config, state_dir, args):
                     if match
                     else "\nGarmin: no activity with the same start time"
                 )
+                if match and songs and config["format"]["pace"]:
+                    print(garmin_block(config, garmin, activity, songs, {}, match))
                 if match and song:
                     new = garmin_title(match, config["titles"], song)
                     print(f"Garmin: new title: {new}" if new else "Garmin: keeps its title")
@@ -1476,7 +1553,9 @@ def cmd_process(config, state_dir, args):
             print("Strava:", "description updated." if changed else "no change made.")
             if garmin:
                 state.save()
-                changed = sync_garmin(config, garmin, activity, entry, build_block(config, songs))
+                record = entry.setdefault("garmin", {})
+                notes = garmin_block(config, garmin, activity, songs, record)
+                changed = sync_garmin(config, garmin, activity, entry, notes)
                 print("Garmin:", "notes updated." if changed else "no change made.")
                 renamed = title_garmin(config, garmin, activity, entry)
                 if renamed:
@@ -1496,7 +1575,7 @@ def backfill_garmin(config, garmin, activity, songs, song, args):
     elif args.dry_run:
         done.append("would add them on Garmin")
     else:
-        block = build_block(config, songs)
+        block = garmin_block(config, garmin, activity, songs, {}, match)
         garmin.set_description(id, merge_description(description, None, block, header))
         done.append("added on Garmin")
     new = song and garmin_title(match, config["titles"], song)
@@ -1518,7 +1597,7 @@ def backfill_strava(config, strava, activity, songs, args, used):
     elif args.dry_run:
         done.append(f"would add {len(songs)} song(s)")
     else:
-        block, fastest = paced_block(config, strava, activity, songs, {})
+        block, fastest = strava_block(config, strava, activity, songs, {})
         strava.set_description(
             id, merge_description(details.get("description"), None, block, header)
         )

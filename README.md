@@ -126,8 +126,9 @@ was the fastest:
     2. Rick Astley – Never Gonna Give You Up (10:12 /mi)
 
 Pauses don't count. Rides show the speed instead. It depends on when the listening
-service says a song started, so treat it as approximate. Garmin gets the list without
-it, because Strava doesn't allow passing its data on.
+service says a song started, so treat it as approximate. In
+[Garmin's notes](#garmin-connect-notes-optional), the pace comes from Garmin's own
+recording, as Strava doesn't allow passing its data on, so it can differ slightly.
 
 ## Alerts (optional)
 

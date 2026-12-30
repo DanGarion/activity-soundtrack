@@ -384,6 +384,7 @@ class EndToEnd(unittest.TestCase):
         self.poll()
         self.assertEqual(self.description(), "\n".join([
             HEADER, "1. Artist – A (4:10 /km)", "2. Artist – B (3:20 /km) ⚡", "3. Artist – C (8:20 /km)"]))
+        # Strava's numbers never go to Garmin, which has none of its own here.
         self.assertTrue(lib.activities[7]["description"].endswith("1. Artist – A\n2. Artist – B\n3. Artist – C"))
         self.poll(END + 3000)
         self.assertEqual(self.streamed(), 1)  # not asked again for the same songs
@@ -391,6 +392,50 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 6000)
         self.assertTrue(self.description().endswith("(8:20 /km)\n4. Artist – D"))
         self.assertEqual((self.streamed(), len(self.puts())), (2, 2))
+
+    def test_garmin_pace(self):
+        lib = self.use_garmin(a=self.garmin_activity(
+            7, START, distance=3000, activityType={"typeKey": "trail_running"}))
+        self.config_path.write_text(self.config_path.read_text() + "[format]\npace = true\n")
+        self.config = app.load_config(self.config_path)
+        # 3 m/s, then 4 m/s, then a pause and 2.5 m/s, in an order and unit of Garmin's choice.
+        rows, metres, moving = [], 0, 0
+        for at in range(0, 1005, 5):
+            paused = 600 < at <= 760
+            speed = 0 if paused or not at else 3 if at <= 300 else 4 if at <= 600 else 2.5
+            metres, moving = metres + speed * 5, moving + 5 * (not paused)
+            rows.append({"metrics": [metres * 100, None, moving, (START + at) * 1000.0]})
+        rows.insert(3, {"metrics": [None, None, None, (START + 11) * 1000.0]})
+        lib.activities[7]["distance"] = metres
+        keys = ("sumDistance", "directHeartRate", "sumMovingDuration", "directTimestamp")
+        lib.details[7] = {"activityDetailMetrics": rows, "metricDescriptors": [
+            {"metricsIndex": i, "key": k} for i, k in enumerate(keys)]}
+        self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
+        expected = (f"{HEADER}\n1. Artist – A (5:33 /km)\n2. Artist – B (4:10 /km) ⚡\n"
+                    "3. Artist – C (6:40 /km)")
+        self.assertIn(expected, self.cli("process", "--dry-run")[1])
+        self.poll()
+        self.assertEqual(lib.activities[7]["description"], expected)
+        self.assertNotIn("/km", self.description())  # and Garmin's don't go to Strava
+        lib.details.clear()
+        self.poll(END + 3000)  # not asked again for the same songs
+        self.assertEqual(lib.activities[7]["description"], expected)
+        self.srv.listens.append(listen(START + 900, "D"))
+        self.poll(END + 6000)  # Garmin's trouble doesn't keep the songs away
+        self.assertTrue(lib.activities[7]["description"].endswith("3. Artist – C\n4. Artist – D"))
+        self.backfill("2027-01-15", command="undo")
+        self.assertEqual(lib.activities[7]["description"], "")
+
+    def test_strava_pace_does_not_affect_garmin_title(self):
+        songs = [app.Song("A", t, START + 300 * i, START + 300 * (i + 1)) for i, t in enumerate("ABC")]
+        self.use_pace()
+        with app.locked_state(self.dir) as state:
+            for enabled, fastest in ((False, "B"), (True, None)):
+                self.config["garmin"]["enabled"] = enabled
+                result = app.strava_block(self.config, app.Strava(self.config, state),
+                                          self.srv.activities[1], songs, {})
+                self.assertIn("⚡", result[0])
+                self.assertEqual(result[1], fastest)
 
     def test_no_pace_without_measurements(self):
         self.config["format"]["pace"] = True
@@ -653,7 +698,7 @@ class EndToEnd(unittest.TestCase):
     def use_garmin(self, **activities):
         """Install a stand-in garminconnect package holding these activities."""
         lib = types.ModuleType("garminconnect")
-        lib.error = None
+        lib.error, lib.details = None, {}
         lib.activities = {a["activityId"]: a for a in activities.values()}
         lib.GarminConnectTooManyRequestsError = type("TooMany", (Exception,), {})
         lib.GarminConnectAuthenticationError = type("Auth", (Exception,), {})
@@ -681,6 +726,9 @@ class EndToEnd(unittest.TestCase):
                     raise lib.error
                 return [a for a in lib.activities.values()
                         if first <= a["startTimeGMT"][:10] <= last]
+
+            def get_activity_details(self, id):
+                return lib.details[int(id)]
 
             def get_activity(self, id):
                 return lib.activities[int(id)]
