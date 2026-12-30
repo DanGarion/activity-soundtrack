@@ -386,7 +386,7 @@ class Strava:
 
     def streams(self, activity_id):
         """Second-by-second measurements."""
-        query = {"keys": "time,distance,moving", "key_by_type": "true"}
+        query = {"keys": "time,distance", "key_by_type": "true"}
         return self._call("GET", f"/activities/{activity_id}/streams", query=query)
 
     def latest_activity(self):
@@ -492,26 +492,21 @@ class Garmin:
         def read(api):
             details = api.get_activity_details(str(match["activityId"]))
             at = {d["key"]: d["metricsIndex"] for d in details.get("metricDescriptors") or []}
-            columns = [at.get(k) for k in ("directTimestamp", "sumDistance", "sumMovingDuration")]
-            if None in columns[:2]:
+            columns = [at.get(k) for k in ("directTimestamp", "sumDistance")]
+            if None in columns:
                 return {}
             rows = [
-                [None if i is None else sample["metrics"][i] for i in columns]
+                [sample["metrics"][i] for i in columns]
                 for sample in details.get("activityDetailMetrics") or []
             ]
-            rows = [r for r in rows if None not in r[:2]]
+            rows = [r for r in rows if None not in r]
             if not rows or not rows[-1][1]:
                 return {}
             # Its units aren't documented, so go by the activity's own distance in metres.
             scale = (match.get("distance") or 0) / rows[-1][1]
-            moved = [
-                before is None or None in (before[2], row[2]) or row[2] > before[2]
-                for before, row in zip([None, *rows], rows)
-            ]
             return {
                 "time": {"data": [r[0] / 1000 for r in rows]},
                 "distance": {"data": [r[1] * scale for r in rows]},
-                "moving": {"data": moved},
             }
 
         return self._call(read)
@@ -888,15 +883,22 @@ def speed_text(activity, speed, units):
 
 
 def song_speeds(streams, start, songs):
-    """Average speed while moving during each song, or None where there's too little to tell."""
-    times, metres, moving = (
-        (streams.get(key) or {}).get("data") or [] for key in ("time", "distance", "moving")
-    )
-    moving = moving or [True] * len(times)
+    """Average speed during each song without stops, or None where there's too little to tell."""
+    times, metres = ((streams.get(key) or {}).get("data") or [] for key in ("time", "distance"))
     steps = [
         (start + times[i], times[i] - times[i - 1], metres[i] - metres[i - 1])
-        for i in range(1, min(len(times), len(metres), len(moving)))
-        if moving[i] and times[i] - times[i - 1] <= 30  # longer gaps are pauses
+        for i in range(1, min(len(times), len(metres)))
+        if 0 < times[i] - times[i - 1] <= 30  # longer gaps are pauses
+    ]
+    # Leave out stops of 10 seconds or more. Strava also marks slow walking as not
+    # moving, and leaving that out would make the pace look too fast.
+    groups = itertools.groupby(steps, key=lambda step: step[2] < 0.5 * step[1])
+    groups = [(slow, list(group)) for slow, group in groups]
+    steps = [
+        step
+        for slow, group in groups
+        if not slow or sum(t for _, t, _ in group) < 10
+        for step in group
     ]
     speeds = []
     for song in songs:

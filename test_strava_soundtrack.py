@@ -118,7 +118,7 @@ class Fake(BaseHTTPRequestHandler):
             rows = rows[(page - 1) * size:page * size]
             return self.reply([{k: v for k, v in a.items() if k != "description"} for a in rows])
         if url.path.endswith("/streams"):
-            assert query == {"keys": "time,distance,moving", "key_by_type": "true"}
+            assert query == {"keys": "time,distance", "key_by_type": "true"}
             if not srv.streams:
                 return self.reply({"message": "Resource Not Found"}, 404)
             return self.reply({k: {"data": v} for k, v in srv.streams.items()})
@@ -365,13 +365,13 @@ class EndToEnd(unittest.TestCase):
     def use_pace(self):
         self.config["format"]["pace"] = True
         # 4 m/s, then 5 m/s, then 2 m/s with a pause, one sample every 5 seconds.
-        times, metres, moving = [0], [0], [False]
+        times, metres = [0], [0]
         while times[-1] < 3600:
             at = times[-1] + 5
             paused = 700 <= at < 800
             speed = 0 if paused else 4 if at <= 300 else 5 if at <= 600 else 2
-            times.append(at), metres.append(metres[-1] + speed * 5), moving.append(not paused)
-        self.srv.streams = {"time": times, "distance": metres, "moving": moving}
+            times.append(at), metres.append(metres[-1] + speed * 5)
+        self.srv.streams = {"time": times, "distance": metres}
 
     def streamed(self):
         return sum(c[1].endswith("/streams") for c in self.srv.calls)
@@ -399,15 +399,15 @@ class EndToEnd(unittest.TestCase):
         self.config_path.write_text(self.config_path.read_text() + "[format]\npace = true\n")
         self.config = app.load_config(self.config_path)
         # 3 m/s, then 4 m/s, then a pause and 2.5 m/s, in an order and unit of Garmin's choice.
-        rows, metres, moving = [], 0, 0
+        rows, metres = [], 0
         for at in range(0, 1005, 5):
             paused = 600 < at <= 760
             speed = 0 if paused or not at else 3 if at <= 300 else 4 if at <= 600 else 2.5
-            metres, moving = metres + speed * 5, moving + 5 * (not paused)
-            rows.append({"metrics": [metres * 100, None, moving, (START + at) * 1000.0]})
-        rows.insert(3, {"metrics": [None, None, None, (START + 11) * 1000.0]})
+            metres += speed * 5
+            rows.append({"metrics": [metres * 100, None, (START + at) * 1000.0]})
+        rows.insert(3, {"metrics": [None, None, (START + 11) * 1000.0]})
         lib.activities[7]["distance"] = metres
-        keys = ("sumDistance", "directHeartRate", "sumMovingDuration", "directTimestamp")
+        keys = ("sumDistance", "directHeartRate", "directTimestamp")
         lib.details[7] = {"activityDetailMetrics": rows, "metricDescriptors": [
             {"metricsIndex": i, "key": k} for i, k in enumerate(keys)]}
         self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
@@ -878,6 +878,23 @@ class Titles(unittest.TestCase):
             ("Swim", 1, "km", None), (None, 1, "km", None),
         ):
             self.assertEqual(app.speed_text({"sport_type": sport}, speed, units), text)
+
+    def test_song_speeds(self):
+        def speed(*steps):  # (seconds, metres), for one song
+            times, metres = [0], [0]
+            for seconds, distance in steps:
+                times.append(times[-1] + seconds), metres.append(metres[-1] + distance)
+            streams = {"time": {"data": times}, "distance": {"data": metres}}
+            [found] = app.song_speeds(streams, 1000, [app.Song("A", "B", 1000, 1000 + times[-1])])
+            return found and round(found, 2)
+
+        walk = [(1, 1.2)] * 60
+        self.assertEqual(speed(*walk), 1.2)
+        self.assertEqual(speed(*[(1, 0), (1, 2.4)] * 30), 1.2)  # uneven samples aren't stops
+        self.assertEqual(speed(*walk, *[(1, 0.1)] * 40, *walk), 1.2)  # a stop
+        self.assertEqual(speed(*walk, (20, 0), *walk, (90, 5)), 1.2)  # stopped the watch
+        self.assertIsNone(speed(*walk[:20]))
+        self.assertIsNone(speed())
 
     def test_fastest_song_is_preferred(self):
         songs = [app.Song("A", t) for t in ("Way Out", "Way In", "Way There")]
