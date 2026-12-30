@@ -1400,7 +1400,9 @@ def backfill_strava(config, strava, activity, songs, args, used):
     header, id = config["format"]["header"], activity["id"]
     song, fastest, done = None, None, []
     details = strava.activity(id)
-    if already_listed(details.get("description"), header, songs):
+    if not songs:
+        done.append("no songs")
+    elif already_listed(details.get("description"), header, songs):
         done.append("already has a song list")
     elif args.dry_run:
         done.append(f"would add {len(songs)} song(s)")
@@ -1456,7 +1458,8 @@ def cmd_backfill(config, state_dir, args):
         label = f"{activity['start_date_local'][:10]} {one_line(activity['name'])}"
         songs, song = activity_songs(config, activity, listens), None
         done = [] if songs else ["no songs"]
-        while songs:
+        # Without songs, a title can still come from the place.
+        while songs or (args.titles and has_default_title(activity)):
             try:
                 # Locked one at a time, so the service can carry on in between.
                 with locked_state(state_dir) as state:

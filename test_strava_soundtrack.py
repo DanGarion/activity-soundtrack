@@ -511,6 +511,14 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("already has a song list, renamed to 'Running: ", out)
         self.assertIn("Garmin already has a song list, renamed on Garmin", out)
         self.assertEqual(self.srv.activities[1]["name"], lib.activities[7]["activityName"])
+        # Without songs, the place is used.
+        self.srv.activities[3].update(DETAILS, start_date_local="2027-01-17T08:00:00Z")
+        for extra, words in ((["--dry-run"], "new title would be"), ([], "renamed to")):
+            self.assertEqual(self.srv.activities[3]["name"], "Morning Run")
+            out = self.backfill("2027-01-17", "--titles", *extra)[1]
+            self.assertIn(f"Morning Run: no songs, {words} 'Running: River Trail (10 km)'", out)
+        self.assertEqual(self.srv.activities[3]["name"], "Running: River Trail (10 km)")
+        self.assertIsNone(self.description(3))
         self.assertIn("Leaving 1 recent", self.backfill("2027-04-24")[1])
 
     def test_backfill_waits_when_limited(self):

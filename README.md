@@ -142,7 +142,7 @@ Give the first and last day. Look at the plan first:
 
 Drop `--dry-run` to add the songs, on Garmin too if that is on. Activities that already
 list the songs, even from another program, are left alone. Add `--titles` to also replace
-Strava's own titles. Strava allows about 25 activities every 15 minutes, so a long period
+Strava's own titles, by the same [rules](#new-titles-optional). Strava allows about 25 activities every 15 minutes, so a long period
 takes a while; if it's interrupted, run it again.
 
 ## New titles (optional)
