@@ -23,6 +23,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
@@ -686,6 +687,29 @@ RACE_DISTANCES = (
     ("Half Marathon", 21000, 21700),
     ("Marathon", 42000, 43300),
 )
+# How long to wait for songs to arrive before making a title without one.
+TITLE_WAIT = 3 * 3600
+# Segments named after these make poor titles.
+DULL_PLACE = re.compile(r"\b(parking|lot|road|rd|driveway|intersection|segment|test)\b|\d$", re.I)
+# Words in a song title that make it a good name for a workout, best ones first.
+FITTING_WORDS = set(
+    """away back better chase chasing faster feet finish go going home keep legs mile miles move
+    moving outside path race road roads run runaway runner runnin running speed steps stronger
+    trail unstoppable walk walking way alive breathe breathless sweat tired""".split()
+)
+NICE_WORDS = set(
+    """again air alone best break broke burn burning climb cold down early emergency end enough
+    everything far fast feel feeling fight fire free good got ground heart heaven hill hit
+    hold hurt know light long lost miss more morning mountain never night over pain rain ready
+    rise shine sky slow smooth start still stop storm strong summer sun sunrise through time today
+    tomorrow tonight trouble try up walls wild wind winter world young""".split()
+)
+# Titles that could read badly as the name of someone's workout.
+UNFIT_TITLE = re.compile(
+    r"\b(\w*fuck\w*|\w*shit\w*|bitch\w*|sex\w*|porn\w*|whore\w*|slut\w*|suicid\w*|kill\w*|murder\w*"
+    r"|dead|death|die|dies|dying|drug\w*|cocaine|heroin|rape\w*|nazi\w*|interlude|intro|outro|untitled)\b",
+    re.I,
+)
 
 
 def sport_words(activity):
@@ -705,19 +729,44 @@ def has_default_title(activity):
     )
 
 
+def plain_name(text, longest):
+    """A song or segment name without extras like '(Live)', or None if it won't do."""
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]|#\w+", " ", one_line(text or ""))
+    text = one_line(re.split(r" [-–/|] ", text + " ")[0]).strip(" -–/|:,.")
+    return text if 3 <= len(text) <= longest else None
+
+
 def place_name(activity):
     """A segment's name, as the place: one with a personal record if possible, else the longest."""
     efforts = [e for e in activity.get("segment_efforts") or [] if not e.get("hidden")]
     efforts.sort(key=lambda e: (e.get("pr_rank") != 1, -(e.get("distance") or 0)))
     for effort in efforts:
-        name = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", one_line(effort.get("name") or ""))
-        name = one_line(name.split(" - ")[0]).strip(" -:,.")
-        if 3 <= len(name) <= 32:
-            return name
+        name = plain_name(effort.get("name"), 32)
+        if name and not DULL_PLACE.search(name):
+            return re.sub(r" (CW|CCW|clockwise|counterclockwise)$", "", name, flags=re.IGNORECASE)
     return None
 
 
-def make_title(activity, units):
+def pick_song(songs, seed, used=()):
+    """The title that suits an activity best, avoiding recently used ones."""
+
+    def rank(title):
+        words = set(re.findall(r"[a-z]+", title.casefold().replace("'", "").replace("’", "")))
+        score = 2 * len(words & FITTING_WORDS) + len(words & NICE_WORDS)
+        # Among equals, the seed makes a choice that varies but can be repeated.
+        return min(score, 4), zlib.crc32(f"{seed} {title}".encode())
+
+    titles = {plain_name(title, 45) for _, title in songs} - {None}
+    fresh = [t for t in titles if t not in used and not UNFIT_TITLE.search(t)]
+    return max(fresh, key=rank, default=None)
+
+
+def distance_text(metres, units):
+    amount = metres / (1609.344 if units == "mi" else 1000)
+    return f"{amount:.{0 if amount >= 10 else 1}f} {units}"
+
+
+def facts_title(activity, units):
     """A title from what stands out about the activity, or None if nothing does."""
     words = sport_words(activity)
     metres = activity.get("distance") or 0
@@ -760,8 +809,7 @@ def make_title(activity, units):
     if race:
         traits.append(race)
     else:
-        amount = metres / (1609.344 if units == "mi" else 1000)
-        traits.append(f"{amount:.{0 if amount >= 10 else 1}f} {units}")
+        traits.append(distance_text(metres, units))
     if race and not kind:
         traits[-1:] = words[:-1] + [race]  # "Trail 10K"
     else:
@@ -774,13 +822,35 @@ def make_title(activity, units):
     return f"{place}: {title}" if place else title
 
 
-def new_title(config, strava, activity):
-    """The title to give an activity, or None to leave it as it is."""
+def make_title(activity, units, songs, used=()):
+    """(title, song it came from). Either can be None."""
+    metres = activity.get("distance") or 0
+    big_record = any(
+        e.get("pr_rank") == 1 and (e.get("distance") or 0) >= 5000
+        for e in activity.get("best_efforts") or []
+    )
+    if activity.get("workout_type") in (1, 11) or big_record:  # a race comes first
+        title = facts_title(activity, units)
+        if title:
+            return title, None
+    if metres < 100:
+        return None, None
+    song = pick_song(songs, activity["id"], used)
+    name = song or place_name(activity)
+    if name:
+        return f"{name} ({distance_text(metres, units)})", song
+    return facts_title(activity, units), None
+
+
+def new_title(config, strava, activity, songs, state):
+    """(title, song) for an activity; no title means leave it as it is."""
     if not config["titles"]["enabled"] or not has_default_title(activity):
-        return None
+        return None, None
     details = strava.activity(activity["id"])
-    # It may have been renamed since it was listed.
-    return make_title(details, config["titles"]["units"]) if has_default_title(details) else None
+    if not has_default_title(details):  # renamed since it was listed
+        return None, None
+    used = {e.get("title_song") for e in state.data["activities"].values()}
+    return make_title(details, config["titles"]["units"], songs, used)
 
 
 # --- processing --------------------------------------------------------------
@@ -791,10 +861,9 @@ def activity_window(activity):
     return start, start + int(activity["elapsed_time"])
 
 
-def activity_block(config, activity):
+def activity_songs(config, activity):
     start, end = activity_window(activity)
-    songs = songs_during(fetch_listens(config, start, end), start, end)
-    return len(songs), build_block(config, songs) if songs else None
+    return songs_during(fetch_listens(config, start, end), start, end)
 
 
 def name_of(activity):
@@ -878,15 +947,8 @@ def poll(config, state, now=None):
         if entry.get("done") or now < entry["next_check"]:
             continue
         try:
-            if not entry.get("titled"):
-                title = new_title(config, strava, activity)
-                if title:
-                    strava.set_name(activity["id"], title)
-                    log.info("%s on Strava: renamed to '%s'", name, title)
-                if config["titles"]["enabled"]:
-                    entry["titled"] = True  # only once, so your own changes stay
-                    state.save()
-            count, block = activity_block(config, activity)
+            songs = activity_songs(config, activity)
+            count, block = len(songs), build_block(config, songs) if songs else None
             log.log(
                 logging.DEBUG if count == entry.get("songs") else logging.INFO,
                 "%s: %s",
@@ -896,6 +958,19 @@ def poll(config, state, now=None):
             entry["songs"] = count
             if block:
                 sync_strava(config, strava, activity, entry, block)
+                state.save()
+            last_check = now >= entry["first_seen"] + svc["recheck_hours"] * 3600
+            if (
+                config["titles"]["enabled"]
+                and not entry.get("titled")
+                and (songs or now >= end + TITLE_WAIT or last_check)
+            ):
+                title, song = new_title(config, strava, activity, songs, state)
+                if title:
+                    strava.set_name(activity["id"], title)
+                    log.info("%s on Strava: renamed to '%s'", name, title)
+                entry["titled"] = True  # only once, so your own changes stay
+                entry["title_song"] = song
                 state.save()
         except (RateLimited, AuthError):
             raise
@@ -911,7 +986,7 @@ def poll(config, state, now=None):
                     garmin = None  # no point trying the others this time
         # Phones often submit listens late, so keep checking for a while.
         entry["next_check"] = int(now + svc["recheck_minutes"] * 60)
-        if now >= entry["first_seen"] + svc["recheck_hours"] * 3600:
+        if last_check:
             entry["done"] = True
             log.info("%s: finished, with %d song(s)", name, entry["songs"])
         state.save()
@@ -999,11 +1074,13 @@ def cmd_process(config, state_dir, args):
             print("No activities found.")
             return
         print(one_line(f"{activity['name']} ({activity['start_date']}, id {activity['id']})") + "\n")
-        title = new_title(config, strava, activity)
+        songs = activity_songs(config, activity)
+        block = build_block(config, songs) if songs else None
+        title, song = new_title(config, strava, activity, songs, state)
         if title:
             print(f"New title: {title}\n")
         if args.dry_run:
-            print(activity_block(config, activity)[1] or "No songs found.")
+            print(block or "No songs found.")
             if garmin:
                 match = garmin.find(activity_window(activity)[0])
                 print(
@@ -1016,7 +1093,6 @@ def cmd_process(config, state_dir, args):
         if title:
             strava.set_name(activity["id"], title)
         key = str(activity["id"])
-        block = activity_block(config, activity)[1]
         if not block:
             print("No songs found.")
             return
@@ -1027,6 +1103,8 @@ def cmd_process(config, state_dir, args):
             "next_check": 0,
         }
         state.data["activities"][key] = entry
+        if title:
+            entry.update(titled=True, title_song=song)
         try:
             changed = sync_strava(config, strava, activity, entry, block)
             print("Strava:", "description updated." if changed else "no change made.")

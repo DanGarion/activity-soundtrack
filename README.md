@@ -109,16 +109,17 @@ secret in the file if that matters to you.
 
 ## New titles (optional)
 
-Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with something
-more specific, such as:
+Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with the name of
+a song you played, such as `Way Away (3.2 mi)`. Song titles with words that suit a
+workout are preferred, and the same one isn't used twice in a week.
 
-- `River Trail: Hilly 10K, 2 PRs`
-- `Late Night 5K PR`
-- `Oak Ridge: 7.4 km Trail Run`
+- **A race, or a personal record over 5K or more,** gets a title about that instead:
+  `River Trail: Hilly 10K Race`.
+- **Without music,** after waiting 3 hours for songs to arrive, it's named after a
+  segment you passed: `Oak Ridge (4.6 mi)`.
 
-They are put together by fixed rules from what Strava knows about the activity: a
-segment you passed, the distance, climbing, personal records, and very early or late
-starts. No AI is involved, as Strava's API policy doesn't allow it.
+The titles are put together by fixed rules. No AI is involved, as Strava's API policy
+doesn't allow it.
 
 Each activity is renamed once at most, and only if it still has one of Strava's own
 English titles. If nothing stands out, the title stays. A segment's name can give away

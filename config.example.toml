@@ -32,8 +32,8 @@ handle = ""
 # enabled = false
 
 [titles]
-# Set to true to replace titles like "Morning Run" with ones made from the segments,
-# distance, climbing and personal records. Titles you wrote yourself are left alone.
+# Set to true to replace titles like "Morning Run" with the name of a song you played
+# and the distance. Titles you wrote yourself are left alone.
 enabled = false
 # "km" or "mi"
 units = "km"

@@ -304,32 +304,48 @@ class EndToEnd(unittest.TestCase):
 
     def test_titles(self):
         self.srv.activities[1].update(DETAILS)
+        self.srv.listens = [listen(START + 10, "Way Away (Live)"), listen(START + 300, "Dull")]
         self.poll()
         self.assertEqual(self.srv.activities[1]["name"], "Morning Run")  # off by default
-        self.config["titles"]["enabled"] = True
+        self.config["titles"].update(enabled=True, units="mi")
         with self.assertLogs("strava-soundtrack") as caught:
             self.poll(END + 3000)
-        self.assertEqual(self.srv.activities[1]["name"], "River Trail: Hilly 10K, 2 PRs")
-        self.assertIn("'Morning Run' on Strava: renamed to 'River Trail: Hilly 10K, 2 PRs'",
-                      caught.records[0].getMessage())
-        # Changing it back is respected, and your own titles are never touched.
+        self.assertEqual(self.srv.activities[1]["name"], "Way Away (6.2 mi)")
+        self.assertIn("'Morning Run' on Strava: renamed to 'Way Away (6.2 mi)'",
+                      [r.getMessage() for r in caught.records])
+        # Changing it back is respected, your own titles are never touched, and a song
+        # is not used again soon.
         self.srv.activities[1]["name"] = "Morning Run"
-        self.add_activity(2)
-        self.srv.activities[2].update(DETAILS, name="Morning Run with Sam")
+        for id, name in ((2, "Morning Run with Sam"), (3, "Morning Run")):
+            self.add_activity(id)
+            self.srv.activities[id].update(DETAILS, name=name)
         self.poll(END + 6000)
+        self.assertEqual([self.srv.activities[i]["name"] for i in (1, 2, 3)],
+                         ["Morning Run", "Morning Run with Sam", "Dull (6.2 mi)"])
+
+    def test_title_waits_for_songs(self):
+        self.srv.activities[1].update(DETAILS)
+        self.config["titles"]["enabled"] = True
+        self.poll()
+        self.poll(END + 9000)
         self.assertEqual(self.srv.activities[1]["name"], "Morning Run")
-        self.assertEqual(self.srv.activities[2]["name"], "Morning Run with Sam")
+        self.poll(END + 3 * 3600)
+        self.assertEqual(self.srv.activities[1]["name"], "River Trail (10 km)")
 
     def test_title_from_command(self):
         self.srv.activities[1].update(DETAILS)
         self.config_path.write_text(self.config_path.read_text() + "[titles]\nenabled = true\n")
         command = ["--config", str(self.config_path), "--state-dir", str(self.dir), "process"]
-        for extra, name in ((["--dry-run"], "Morning Run"), ([], "River Trail: Hilly 10K, 2 PRs")):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                app.main(command + extra)
-            self.assertIn("New title: River Trail: Hilly 10K, 2 PRs", out.getvalue())
-            self.assertEqual(self.srv.activities[1]["name"], name)
+        for songs in ([], [listen(START + 10, "Way Away")]):
+            self.srv.listens = songs
+            self.srv.activities[1]["name"] = "Morning Run"
+            title = "Way Away (10 km)" if songs else "River Trail (10 km)"
+            for extra, name in ((["--dry-run"], "Morning Run"), ([], title)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(app.main(command + extra), 0)
+                self.assertIn(f"New title: {title}", out.getvalue())
+                self.assertEqual(self.srv.activities[1]["name"], name)
 
     def test_nothing_is_kept_over_a_week(self):
         self.srv.listens = [listen(START + 10, "One")]
@@ -528,9 +544,30 @@ DETAILS = {
 
 class Titles(unittest.TestCase):
     def title(self, units="km", **changes):
-        return app.make_title({"sport_type": "Run", **DETAILS, **changes}, units)
+        return app.facts_title({"sport_type": "Run", **DETAILS, **changes}, units)
 
-    def test_titles(self):
+    def test_songs(self):
+        def title(*songs, used=(), **changes):
+            activity = {"id": 1, "sport_type": "Run", **DETAILS, "distance": 4000, **changes}
+            return app.make_title(activity, "km", [("A", s) for s in songs], used)
+
+        self.assertEqual(title("Decode", "Way Away", "Murder on the Run"), ("Way Away (4.0 km)", "Way Away"))
+        self.assertEqual(title("Holiday / Boulevard"), ("Holiday (4.0 km)", "Holiday"))
+        self.assertEqual(title("Way Away", used={"Way Away"}), ("River Trail (4.0 km)", None))
+        self.assertEqual(title("Way Away", workout_type=1), ("River Trail: Hilly 4.0 km Race, 2 PRs", None))
+        self.assertEqual(title("Way Away", distance=5000, best_efforts=[
+            {"name": "5K", "distance": 5000, "pr_rank": 1}])[0], "River Trail: Hilly 5K PR")
+        self.assertEqual(title("Way Away", distance=0), (None, None))
+
+    def test_places(self):
+        for name, expected in (
+            ("Oak Loop (north) - Club Night - #CLUB", "Oak Loop"), ("Oak Loop CW", "Oak Loop"),
+            ("Parking Lot #1 to Lake #CLUB", None), ("main road to lot", None),
+            ("Can I Pet Your Dog?", "Can I Pet Your Dog?"),
+        ):
+            self.assertEqual(app.place_name({"segment_efforts": [{"name": name}]}), expected)
+
+    def test_facts(self):
         plain = {"segment_efforts": [], "pr_count": 0, "total_elevation_gain": 5}
         five = {"name": "5K", "distance": 5000, "pr_rank": 1}
         for changes, expected in (
