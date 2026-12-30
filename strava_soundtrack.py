@@ -100,7 +100,7 @@ DEFAULTS = {
     },
     "format": {
         "header": "🎵 Songs from this activity:",
-        "line": "{n}. {artist} – {title}",
+        "line": "{n}. {title} – {artist}",
         "max_songs": 100,
         "pace": False,
     },

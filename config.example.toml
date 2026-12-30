@@ -63,7 +63,7 @@ units = "km"
 
 [format]
 # header = "🎵 Songs from this activity:"
-# line = "{n}. {artist} – {title}"
+# line = "{n}. {title} – {artist}"
 # 0 means no limit.
 # max_songs = 100
 # Add your pace (or speed, on rides) during each song, medals for the three

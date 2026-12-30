@@ -177,7 +177,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.listens = [listen(START - 5000, "Before"), listen(START + 10, "Señor & Co"),
                             listen(START + 300, "Two"), listen(END, "After")]
         self.poll()
-        expected = f"Nice & easy\n\n{HEADER}\n1. Artist – Señor & Co\n2. Artist – Two"
+        expected = f"Nice & easy\n\n{HEADER}\n1. Señor & Co – Artist\n2. Two – Artist"
         self.assertEqual(self.description(), expected)
         self.poll(END + 800)
         self.poll(END + 9000)
@@ -215,7 +215,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.listens.append(listen(START + 10, "One"))
         self.poll(END + 6000)
         self.assertEqual(
-            self.description(), f"{HEADER}\n1. Artist – One\n2. Artist – Two\n\nadded by me")
+            self.description(), f"{HEADER}\n1. One – Artist\n2. Two – Artist\n\nadded by me")
 
     def test_hand_edits_win(self):
         self.srv.listens = [listen(START + 10, "One")]
@@ -227,7 +227,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.description(), "I removed it")
 
     def test_no_duplicate_if_state_was_lost_after_writing(self):
-        self.srv.activities[1]["description"] = f"{HEADER}\n1. Artist – One"
+        self.srv.activities[1]["description"] = f"{HEADER}\n1. One – Artist"
         self.srv.listens = [listen(START + 10, "One")]
         self.poll()
         self.assertEqual(self.puts(), [])
@@ -290,7 +290,7 @@ class EndToEnd(unittest.TestCase):
                 "access_token": "a0", "refresh_token": "r0", "expires_at": 9_999_999_999}}))
             self.poll()
             self.assertEqual(
-                self.description(), f"{HEADER}\n1. A, B – Carried\n2. A, B – One\n3. A, B – Two")
+                self.description(), f"{HEADER}\n1. Carried – A, B\n2. One – A, B\n3. Two – A, B")
 
     def test_redirects_stay_on_the_server(self):
         port = self.srv.server_port
@@ -309,7 +309,7 @@ class EndToEnd(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             app.main(["--config", str(self.config_path), "--state-dir", str(self.dir),
                       "process", "--dry-run"])
-        self.assertIn("1. Artist – Ti[31mtle 👩‍🎤", out.getvalue())
+        self.assertIn("1. Ti[31mtle 👩‍🎤 – Artist", out.getvalue())
         with self.assertLogs("strava-soundtrack") as caught:
             self.poll()
         shown = [out.getvalue().replace("\n", "")] + [r.getMessage() for r in caught.records]
@@ -383,14 +383,14 @@ class EndToEnd(unittest.TestCase):
         self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
         self.poll()
         self.assertEqual(self.description(), "\n".join([
-            HEADER, "1. Artist – A (4:10 /km) 🥈", "2. Artist – B (3:20 /km) 🥇", "3. Artist – C (8:20 /km) 🥉"]))
+            HEADER, "1. A – Artist (4:10 /km) 🥈", "2. B – Artist (3:20 /km) 🥇", "3. C – Artist (8:20 /km) 🥉"]))
         # Strava's numbers never go to Garmin, which has none of its own here.
-        self.assertTrue(lib.activities[7]["description"].endswith("1. Artist – A\n2. Artist – B\n3. Artist – C"))
+        self.assertTrue(lib.activities[7]["description"].endswith("1. A – Artist\n2. B – Artist\n3. C – Artist"))
         self.poll(END + 3000)
         self.assertEqual(self.streamed(), 1)  # not asked again for the same songs
         self.srv.listens.append(listen(START + 3590, "D"))  # too short to measure
         self.poll(END + 6000)
-        self.assertTrue(self.description().endswith("(8:20 /km) 🥉\n4. Artist – D"))
+        self.assertTrue(self.description().endswith("(8:20 /km) 🥉\n4. D – Artist"))
         self.assertEqual((self.streamed(), len(self.puts())), (2, 2))
 
     def test_garmin_pace(self):
@@ -411,8 +411,8 @@ class EndToEnd(unittest.TestCase):
         lib.details[7] = {"activityDetailMetrics": rows, "metricDescriptors": [
             {"metricsIndex": i, "key": k} for i, k in enumerate(keys)]}
         self.srv.listens = [listen(START + 300 * i, t) for i, t in enumerate(("A", "B", "C"))]
-        expected = (f"{HEADER}\n1. Artist – A (5:33 /km) 🥈\n2. Artist – B (4:10 /km) 🥇\n"
-                    "3. Artist – C (6:40 /km) 🥉")
+        expected = (f"{HEADER}\n1. A – Artist (5:33 /km) 🥈\n2. B – Artist (4:10 /km) 🥇\n"
+                    "3. C – Artist (6:40 /km) 🥉")
         self.assertIn(expected, self.cli("process", "--dry-run")[1])
         self.poll()
         self.assertEqual(lib.activities[7]["description"], expected)
@@ -422,7 +422,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(lib.activities[7]["description"], expected)
         self.srv.listens.append(listen(START + 900, "D"))
         self.poll(END + 6000)  # Garmin's trouble doesn't keep the songs away
-        self.assertTrue(lib.activities[7]["description"].endswith("3. Artist – C\n4. Artist – D"))
+        self.assertTrue(lib.activities[7]["description"].endswith("3. C – Artist\n4. D – Artist"))
         self.backfill("2027-01-15", command="undo")
         self.assertEqual(lib.activities[7]["description"], "")
 
@@ -441,7 +441,7 @@ class EndToEnd(unittest.TestCase):
         self.config["format"]["pace"] = True
         self.srv.listens = [listen(START, "A")]
         self.poll()
-        self.assertEqual(self.description(), f"{HEADER}\n1. Artist – A")
+        self.assertEqual(self.description(), f"{HEADER}\n1. A – Artist")
 
     def alerted(self):
         texts = [raw for raw, _ in self.srv.alerts]
@@ -546,7 +546,7 @@ class EndToEnd(unittest.TestCase):
 
         out = self.backfill("2027-01-15", "2027-01-17")[1]
         self.assertIn("2027-01-15 Morning Run: added 2 song(s), added on Garmin", out)
-        songs = f"{HEADER}\n1. Artist – One\n2. Artist – Two"
+        songs = f"{HEADER}\n1. One – Artist\n2. Two – Artist"
         self.assertEqual(self.description(1), f"Felt good\n\n{songs}")
         self.assertEqual(lib.activities[7]["description"], songs)
         self.assertEqual(len(self.puts()), 1)
@@ -675,7 +675,7 @@ class EndToEnd(unittest.TestCase):
         with mock.patch.object(app, "server_address", lambda url: url):
             self.poll()
         self.assertEqual(self.description(), "\n".join([
-            HEADER, "1. A, B – Carried", "2. A, B – One", "3. C – Two", "4. A, B – Submitted late"]))
+            HEADER, "1. Carried – A, B", "2. One – A, B", "3. Two – C", "4. Submitted late – A, B"]))
         # Stopped paging soon after passing the activity: 3 pages, not 12.
         listed = [c for c in self.srv.calls if "listRecords" in c[1]]
         self.assertEqual(len(listed), 5)
@@ -690,7 +690,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.listens = [listen(START + 10, "One")]
         code, out = self.cli("process", "--dry-run")
         self.assertEqual(code, 0)
-        self.assertIn("1. Artist – One", out)
+        self.assertIn("1. One – Artist", out)
         self.assertEqual(self.puts(), [])
         self.assertIn("Strava: description updated", self.cli("process", "1")[1])
         self.assertIn("Strava: no change", self.cli("process", "1")[1])
@@ -762,14 +762,14 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("matches 'Run' (id 7)", self.cli("process", "--dry-run")[1])
         self.assertEqual(lib.activities[7]["description"], "Felt good")
         self.poll()
-        self.assertEqual(self.description(), f"{HEADER}\n1. Artist – One")
-        self.assertEqual(lib.activities[7]["description"], f"Felt good\n\n{HEADER}\n1. Artist – One")
+        self.assertEqual(self.description(), f"{HEADER}\n1. One – Artist")
+        self.assertEqual(lib.activities[7]["description"], f"Felt good\n\n{HEADER}\n1. One – Artist")
         # A hand edit on Strava stops updates there, not on Garmin.
         self.srv.activities[1]["description"] = "mine"
         self.srv.listens.append(listen(START + 500, "Two"))
         self.poll(END + 6000)
         self.assertEqual(self.description(), "mine")
-        self.assertTrue(lib.activities[7]["description"].endswith("2. Artist – Two"))
+        self.assertTrue(lib.activities[7]["description"].endswith("2. Two – Artist"))
         lib.activities[7]["description"] = "mine too"
         self.srv.listens.append(listen(START + 900, "Three"))
         self.poll(END + 12000)
@@ -1074,6 +1074,8 @@ class Songs(unittest.TestCase):
                         found = app.remove_block(config, text.format(block).replace("\n", ends))
                         self.assertEqual(found, (left, min(limit, 3)), (line, text))
         config["format"]["line"] = app.DEFAULTS["format"]["line"]
+        # Lists from before the title came first.
+        self.assertEqual(app.remove_block(config, f"Hi\n\n{HEADER}\n1. A – B (9:34 /mi) ⚡\n2. C – D"), ("Hi", 2))
         self.assertEqual(app.remove_block(config, "Mine"), ("Mine", 0))
         self.assertEqual(app.remove_block(config, None), ("", 0))
         for edited in ("", " and more\n1. A – B", "\n2. A – B", "\n1. A – B\nx\n3. A – B"):
