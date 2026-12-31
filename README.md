@@ -303,8 +303,12 @@ starting with the week in which you turn this on. For a post about each activity
 an hour after it ends, set `posts = "each"`.
 
 Posts are saved as drafts for you to read and publish. To publish them right away, set
-`status = "publish"`. A post is written once and not changed afterwards, so you can edit or
-delete it. To add an older one, use `--post` with the command above.
+`status = "publish"`. The service writes a post once and doesn't change it afterwards, so you can edit or delete
+it.
+
+To add an older one, use `--post` with the command above. If its draft is already there,
+that updates it, for example after you changed a setting. A post that is published or that
+you edited is only overwritten with `--replace`.
 
 To file the posts, name `categories` and `tags`, such as `categories = ["Running"]` and
 `tags = ["running", "music"]`. Categories must exist in WordPress already, while missing tags

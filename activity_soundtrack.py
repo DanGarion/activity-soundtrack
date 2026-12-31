@@ -1481,7 +1481,7 @@ def is_public(activity):
     return not activity.get("private") and activity.get("visibility", "everyone") == "everyone"
 
 
-def share_on_bluesky(config, garmin, activity, songs):
+def share_on_bluesky(config, state, garmin, activity, songs):
     label = name_of(activity)
     if not is_public(activity):
         log.info("%s: not posted on Bluesky, as not everyone can see it on Strava", label)
@@ -1897,25 +1897,35 @@ class WordPress:
                 ids.append(self._call("POST", f"/wp/v2/{kind}", data={"name": name})["id"])
         return ids
 
-    def add(self, title, slug, parts):
-        """(its address, whether it's new). The slug makes sure that it's added only once."""
-        query = {"slug": slug, "status": "any", "_fields": "id,link"}
+    def add(self, state, title, slug, parts, update=False, replace=False):
+        """(its address, "added", "updated" or "kept"). The slug makes sure it's added only once.
+
+        `update` is for a draft that nobody has changed since, and `replace` for any post.
+        """
+        query = {"slug": slug, "status": "any", "_fields": "id,link,status,modified_gmt"}
         found = self._call("GET", "/wp/v2/posts", query)
+        written = state.data.setdefault("wordpress_posts", {})  # when we last changed each one
         if found:
-            return found[0]["link"], False
-        data = {
-            "title": html.escape(title, quote=False),
-            "slug": slug,
-            "status": self.settings["status"],
-            "content": as_blocks(parts),
-        }
+            [post, *_] = found
+            untouched = post["status"] == "draft" and post["modified_gmt"] == written.get(slug)
+            if not (replace or (update and untouched)):
+                return post["link"], "kept"
+        data = {"title": html.escape(title, quote=False), "content": as_blocks(parts)}
+        if not found:
+            data.update(slug=slug, status=self.settings["status"])
         for kind in ("categories", "tags"):
             if self.settings[kind]:
                 data[kind] = self._terms(kind)
-        post = self._call("POST", "/wp/v2/posts", data=data)
+        route = f"/wp/v2/posts/{post['id']}" if found else "/wp/v2/posts"
+        post = self._call("POST", route, data=data)
         if not isinstance(post, dict) or "id" not in post:
             raise ApiError("WordPress didn't confirm the post; is 'url' its exact address?")
-        return post["link"], True
+        written.pop(slug, None)
+        written[slug] = post.get("modified_gmt")
+        for old in list(written)[:-100]:
+            del written[old]
+        state.save()
+        return post["link"], "updated" if found else "added"
 
 
 def article_for(config, garmin, activity, songs):
@@ -1925,13 +1935,13 @@ def article_for(config, garmin, activity, songs):
     return compose_article(config, garmin, match, songs)
 
 
-def share_on_wordpress(config, garmin, activity, songs):
+def share_on_wordpress(config, state, garmin, activity, songs):
     label = name_of(activity)
     if not is_public(activity):
         log.info("%s: not added to WordPress, as not everyone can see it on Strava", label)
         return
-    link, new = WordPress(config).add(*article_for(config, garmin, activity, songs))
-    if new:
+    link, result = WordPress(config).add(state, *article_for(config, garmin, activity, songs))
+    if result == "added":
         log.info("%s: added to WordPress as %s: %s", label, post_kind(config), link)
 
 
@@ -1983,8 +1993,8 @@ def weekly_roundup(config, state, strava, garmin, now):
         if due >= date.fromisoformat(record["week"]):
             article = week_for(config, strava, garmin, due)
             if article:
-                link, new = blog.add(*article)
-                if new:
+                link, result = blog.add(state, *article)
+                if result == "added":
                     log.info("added the week of %s to WordPress as %s: %s", due, post_kind(config), link)
             else:
                 log.info("nothing to add to WordPress for the week of %s", due)
@@ -2252,7 +2262,7 @@ def poll(config, state, now=None):
             if now < end + delay and not last_check:
                 continue
             try:
-                share(config, garmin, activity, songs)
+                share(config, state, garmin, activity, songs)
                 entry[key] = True
                 results.setdefault(outlet, None)
             except NoGarminMatch:
@@ -2677,6 +2687,7 @@ def week_or_id(text):
 def cmd_wordpress(config, state_dir, args):
     if not config["garmin"]["enabled"]:
         raise ConfigError("WordPress posts are made from Garmin's data, so turn on Garmin first")
+    args.post = args.post or args.replace
     if args.post and not config["wordpress"]["url"]:
         raise ConfigError("set 'url', 'username' and 'app_password' in [wordpress] first")
     what, today = args.what, datetime.now().date()
@@ -2708,8 +2719,14 @@ def cmd_wordpress(config, state_dir, args):
         if not args.post:
             print("Preview: nothing was sent to WordPress. Add --post to do that.")
             return
-        link, new = WordPress(config).add(*article)
-        print(f"Added as {post_kind(config)}: {link}" if new else f"Already there: {link}")
+        link, result = WordPress(config).add(state, *article, update=True, replace=args.replace)
+        if result == "added":
+            print(f"Added as {post_kind(config)}: {link}")
+        elif result == "updated":
+            print(f"Updated: {link}")
+        else:
+            print(f"Already there, and not changed: {link}")
+            print("It's published, or was changed in WordPress. To overwrite it, use --replace.")
 
 
 def cmd_test_alert(config, state_dir, args):
@@ -2786,6 +2803,9 @@ def main(argv=None):
         help="a day in the week, such as 2026-10-05, or an activity id (default: the latest)",
     )
     wordpress.add_argument("--post", action="store_true", help="also add it to WordPress")
+    wordpress.add_argument(
+        "--replace", action="store_true", help="the same, and overwrite one that is there"
+    )
     wordpress.set_defaults(func=cmd_wordpress)
     commands.add_parser("test-alert", help="send a test alert").set_defaults(func=cmd_test_alert)
     args = parser.parse_args(argv)

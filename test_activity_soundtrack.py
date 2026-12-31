@@ -140,11 +140,17 @@ class Fake(BaseHTTPRequestHandler):
                 assert kind == "tags"
                 srv.terms[kind].append({"id": 50 + len(srv.terms[kind]), **json.loads(raw)})
                 return self.reply(srv.terms[kind][-1], 201)
+            number = int(kind.removeprefix("posts").strip("/") or 0)
+            if number:
+                post = srv.blog[number - 1]
+                post.update(json.loads(raw), modified_gmt=str(len(srv.calls)))
+                return self.reply(post)
             assert kind == "posts"
             if self.command == "GET":
                 assert query["status"] == "any"
                 return self.reply([p for p in srv.blog if p["slug"] == query["slug"]])
-            srv.blog.append({**json.loads(raw), "id": len(srv.blog) + 1, "link": "http://blog/?p=1"})
+            srv.blog.append({**json.loads(raw), "id": len(srv.blog) + 1,
+                             "link": "http://blog/?p=1", "modified_gmt": str(len(srv.calls))})
             return self.reply(srv.blog[-1], 201)
         if url.path.startswith("/alert/"):
             srv.alerts.append((raw, self.headers.get("Authorization")))
@@ -863,7 +869,18 @@ class EndToEnd(unittest.TestCase):
             self.config["wordpress"]["categories"] = ["Running", "Rock & Roll"]
             self.assertIn("Categories: Running, Rock & Roll\nTags: Music, New\n", self.cli("wordpress", "1")[1])
             self.assertIn("Added as a draft", self.cli("wordpress", "1", "--post")[1])
-            self.assertIn("Already there", self.cli("wordpress", "1", "--post")[1])
+            [post] = self.srv.blog
+            self.config["wordpress"].update(place="off", status="publish")
+            self.assertIn("Updated: ", self.cli("wordpress", "1", "--post")[1])
+            self.assertNotIn("Oslo", post["content"])
+            self.assertEqual(post["status"], "draft")  # publishing stays up to you
+            post.update(content="mine", modified_gmt="later")
+            self.assertIn("not changed", self.cli("wordpress", "1", "--post")[1])
+            self.assertEqual(post["content"], "mine")
+            self.assertIn("Updated: ", self.cli("wordpress", "1", "--replace")[1])
+            self.assertIn("One – Artist", post["content"])
+            post["status"] = "publish"
+            self.assertIn("not changed", self.cli("wordpress", "1", "--post")[1])
         self.assertEqual((self.srv.blog[0]["categories"], self.srv.blog[0]["tags"]), ([2, 3], [9, 51]))
         self.assertEqual(len(self.srv.blog), 1)
 
