@@ -1728,11 +1728,16 @@ def band_page(name, titles):
     if len(ids) != 1 or not same(name):
         return None
     [band] = ids
-    for relation in ask(f"artist/{band}", inc="url-rels").get("relations") or []:
-        page = (relation.get("url") or {}).get("resource") or ""
-        if relation.get("type") == "official homepage" and not relation.get("ended"):
-            if re.match(r"https?://", page):
-                return page
+    pages = [
+        (relation.get("url") or {}).get("resource") or ""
+        for relation in ask(f"artist/{band}", inc="url-rels").get("relations") or []
+        if relation.get("type") == "official homepage" and not relation.get("ended")
+    ]
+    pages = [page for page in pages if re.match(r"https?://", page)]
+    # Labels in other countries can be listed too, so prefer an address with the band's name.
+    own = [page for page in pages if same(name) in same(urllib.parse.urlsplit(page).netloc)]
+    if own or len(pages) == 1:
+        return (own or pages)[0]
     return f"https://musicbrainz.org/artist/{band}"
 
 

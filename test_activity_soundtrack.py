@@ -926,12 +926,18 @@ class EndToEnd(unittest.TestCase):
         self.srv.band_urls.append(
             {"type": "official homepage", "ended": False, "url": {"resource": "https://b.example"}})
         self.assertEqual(page(), "https://b.example")
+        self.srv.band_urls.insert(0, {
+            "type": "official homepage", "ended": False, "url": {"resource": "https://label.example/the-band"}})
+        self.assertEqual(page(), "https://musicbrainz.org/artist/good")  # which one is theirs?
+        self.srv.band_urls.append(
+            {"type": "official homepage", "ended": False, "url": {"resource": "https://www.the-band.example/"}})
+        self.assertEqual(page(), "https://www.the-band.example/")
         self.srv.recordings.append(recording("It's Two", "namesake"))
         self.assertIsNone(page())  # two bands with that name and song
         self.srv.recordings.pop()
         self.srv.band_queries.clear()
         self.srv.band_busy = 3
-        self.assertEqual(page(), "https://b.example")
+        self.assertEqual(page(), "https://www.the-band.example/")
         self.srv.band_busy = 99
         self.assertRaises(app.ApiError, page)
 
