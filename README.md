@@ -226,10 +226,8 @@ Post new activities, with the whole song list in replies:
 
     Ran 2.6 mi in 30:00 (11:33 /mi) with 9 songs by Jimmy Eat World, MxPx, Yellowcard and more.
 
-    🥇 Bleed American – Jimmy Eat World (8:56 /mi)
-    🥈 Responsibility – MxPx (9:35 /mi)
-    🥉 Ocean Avenue – Yellowcard (10:19 /mi)
-    🐢 First Date – blink-182 (17:53 /mi)
+    The songs I listened to on my run are in the replies, with my pace for each.
+    🥇🥈🥉 are the fastest and 🐢 is the slowest.
 
 1. Turn on [Garmin Connect notes](#garmin-connect-notes-optional). The posts are made from
    Garmin's data, as Strava doesn't allow passing its data on.

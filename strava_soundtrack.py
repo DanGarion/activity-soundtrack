@@ -1269,15 +1269,14 @@ def compose_posts(config, match, description, songs, streams):
             return f" by {', '.join(names)} and more."
         return f" by {', '.join(names[:-1])} and {names[-1]}." if names[1:] else f" by {names[0]}."
 
-    def line(i):
-        song = songs[i]
-        return f"{marks.get(i, '🎵')} {song.title} – {song.artist}" + (f" ({paces[i]})" if paces[i] else "")
-
-    best = [line(i) for i in marks or range(min(3, len(songs)))]
-    # As much as fits: fewer artists first, then fewer songs.
-    for lines, most in [(best, 4), (best, 3), (best, 2), (best[:3], 3), (best[:3], 2),
-                        (best[:3], 0), (best[:2], 0), (best[:1], 0), ([], 0)]:
-        text = "\n\n".join(p for p in (title, summary + credits(most), "\n".join(lines)) if p)
+    about = ""
+    if config["bluesky"]["full_list"]:
+        about = f"The songs I listened to on my {activity['sport_type'].lower()} are in the replies"
+        about += ", with my pace for each." if any(paces) else "."
+        if marks:
+            about += " 🥇🥈🥉 are the fastest" + (" and 🐢 is the slowest." if len(marks) > 3 else ".")
+    for most in (4, 3, 2, 1, 0):  # as many artists as fit
+        text = "\n\n".join(p for p in (title, summary + credits(most), about) if p)
         if len(text) <= POST_LENGTH:
             break
     posts = [shorten(text, POST_LENGTH)]

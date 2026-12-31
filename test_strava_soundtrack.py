@@ -647,7 +647,8 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 3700)
         texts = self.texts()
         self.assertTrue(texts[0].startswith(
-            "Running (5.0 km)\n\nRan 5.0 km in 1:00:00 with 15 songs by Artist.\n\n🎵 Song number 0 – Artist\n"))
+            "Running (5.0 km)\n\nRan 5.0 km in 1:00:00 with 15 songs by Artist.\n\n"
+            "The songs I listened to on my run are in the replies."))
         self.assertEqual("\n".join(texts[1:]), lib.activities[7]["description"])
         self.assertGreater(len(texts), 2)
         self.assertLessEqual(max(map(len, texts)), 300)
@@ -1018,12 +1019,14 @@ class Titles(unittest.TestCase):
 
         names = [("X", "One"), ("Y", "Two"), ("X", "Three"), ("Z", "Four"), ("X", "Five")]
         text = posts(*names)[0]
-        self.assertIn("Running: One (3.1 mi)\n\nRan 3.1 mi in 30:00 (9:39 /mi) with 5 songs by X, Y and Z.\n\n🥇 One – X (", text)
-        self.assertIn("\n🐢 Five – X (", text)
+        self.assertIn("Running: One (3.1 mi)\n\nRan 3.1 mi in 30:00 (9:39 /mi) with 5 songs by X, Y and Z.\n\n"
+                      "The songs I listened to on my run are in the replies, with my pace for each. "
+                      "🥇🥈🥉 are the fastest and 🐢 is the slowest.", text)
         for length in range(3, 330, 9):  # long names never make a post too long
             for text in posts(*[(f"{i}" * length, f"{i}T" * length) for i in range(9)]):
                 self.assertLessEqual(len(text), 300)
         config["bluesky"]["full_list"] = False
+        self.assertTrue(posts(*names)[0].endswith("by X, Y and Z."))
         self.assertEqual(len(posts(*names)), 1)
         self.assertIn("with 1 song by X.", posts(("X", "One"))[0])
 
