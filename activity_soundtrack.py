@@ -1658,9 +1658,16 @@ def linked(places):
     return out
 
 
-def map_credit(places):
-    """OpenStreetMap asks to be named where its data is used."""
-    return [("map credit",)] * any(where.startswith("at ") for where, _ in places)
+def sources(places, bands):
+    """A line that credits who the links are from. OpenStreetMap asks for it."""
+    line = []
+    if any(where.startswith("at ") for where, _ in places):
+        line += [("Park names © ", None)]
+        line += [("OpenStreetMap contributors", "https://www.openstreetmap.org/copyright")]
+    if any(bands.values()):
+        line += [(". Band links from " if line else "Band links from ", None)]
+        line += [("MusicBrainz", "https://musicbrainz.org")]
+    return [("lines", [("", line)])] if line else []
 
 
 def sport_of(match):
@@ -1685,8 +1692,8 @@ def song_items(config, match, songs, streams):
 
 # A post is a list of parts: ("heading", text), ("lines", [(bold, plain), ...]) where plain can
 # also be a list of (text, link or None),
-# ("table", rows with the first as header or None), ("songs", [text, ...]) ("credit",),
-# ("map credit",), or ("excerpt", text), which blogs show in lists of posts.
+# ("table", rows with the first as header or None), ("songs", [text, ...]) ("credit",)
+# or ("excerpt", text), which blogs show in lists of posts.
 
 
 def band_page(name, titles):
@@ -1788,7 +1795,7 @@ def compose_article(config, garmin, match, songs):
         excerpt += f" Where: {' and '.join(places)}."
     parts = [("excerpt", excerpt), *parts, ("heading", "The songs I listened to")]
     parts += [("songs", song_items(config, match, songs, streams)[0])]
-    parts += map_credit([(where, places)])
+    parts += sources([(where, places)], {})
     return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
 
 
@@ -1859,13 +1866,13 @@ def compose_week(config, garmin, monday, days, before, known_bands):
         pace = speed_text({"sport_type": main.sport}, speed, units)
         best.append(("Fastest song: ", f"{song.title} – {song.artist} ({pace})"))
     counts = collections.Counter(song.artist for song in played)
-    artists = [a for a, count in counts.most_common(3) if count > 1]
+    artists, bands = [a for a, count in counts.most_common(3) if count > 1], {}
     if artists:
-        pages = band_pages(config, known_bands, artists, played)
-        bands = (
-            (a, pages[a], f" ({counts[a]}{'' if n else ' songs'})") for n, a in enumerate(artists)
+        bands = band_pages(config, known_bands, artists, played)
+        named = (
+            (a, bands[a], f" ({counts[a]}{'' if n else ' songs'})") for n, a in enumerate(artists)
         )
-        best.append(("Most played: ", linked(bands)))
+        best.append(("Most played: ", linked(named)))
     visits = collections.Counter(p for m in groups[main.sport] for p in places[m["activityId"]][1])
     if visits:
         pages = {name: page for _, found in places.values() for name, page in found.items()}
@@ -1895,7 +1902,7 @@ def compose_week(config, garmin, monday, days, before, known_bands):
             if "Time" in rows:
                 parts.append(("lines", [("", rows["Time"] + (f" ({pace})" if pace else ""))]))
             parts.append(("songs", listed[match["activityId"]][0]))
-    parts += map_credit(places.values())
+    parts += sources(places.values(), bands)
     return title, f"my-week-{monday}", parts + [("credit",)] * config["wordpress"]["credit"]
 
 
@@ -1921,8 +1928,6 @@ def as_text(parts):
             out.append("\n".join("".join(map(str.ljust, row, widths)).rstrip() for row in rows))
         elif kind == "songs":
             out.append("\n".join(f"{n}. {text}" for n, text in enumerate(content[0], 1)))
-        elif kind == "map credit":
-            out.append("Park names © OpenStreetMap contributors")
         else:
             out.append(CREDIT)
     return "\n\n".join(out)
@@ -1971,9 +1976,6 @@ def as_blocks(parts):
             items = "\n\n".join(block("list-item", f"<li>{safe(text)}</li>") for text in content[0])
             items = f'<ol class="wp-block-list">{items}</ol>'
             out.append(block("list", items, '{"ordered":true}'))
-        elif kind == "map credit":
-            link = '<a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
-            out.append(block("paragraph", f"<p>Park names © {link}</p>"))
         else:
             link = f'<a href="https://{CREDIT_LINK}">Activity Soundtrack</a>'
             out.append(block("paragraph", f"<p>Made with {link}</p>"))

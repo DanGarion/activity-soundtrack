@@ -951,6 +951,7 @@ class EndToEnd(unittest.TestCase):
         with mock.patch.object(app, "load_config", return_value=self.config):
             out = self.cli("wordpress", "2027-01-12")[1]
             self.assertIn("Most played: Artist <https://musicbrainz.org/artist/a> (2 songs)", out)
+            self.assertIn("\n\nBand links from MusicBrainz <https://musicbrainz.org>\n", out)
             self.srv.band_queries.clear()
             self.assertIn("Artist <https", self.cli("wordpress", "2027-01-12")[1])
             self.assertEqual(self.srv.band_queries, [])  # remembered
@@ -959,7 +960,9 @@ class EndToEnd(unittest.TestCase):
             state.data["bands"]["Artist"][1] -= 91 * 86400
             state.save()
             with self.assertLogs("activity-soundtrack"):
-                self.assertIn("Most played: Artist (2 songs)", self.cli("wordpress", "2027-01-12")[1])
+                out = self.cli("wordpress", "2027-01-12")[1]
+            self.assertIn("Most played: Artist (2 songs)", out)
+            self.assertNotIn("MusicBrainz", out)
             self.srv.band_queries.clear()
             self.config["wordpress"]["band_links"] = False
             self.assertIn("Most played: Artist (2 songs)", self.cli("wordpress", "2027-01-12")[1])
