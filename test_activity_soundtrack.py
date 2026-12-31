@@ -119,6 +119,20 @@ class Fake(BaseHTTPRequestHandler):
                              "value": plays[k]} for k in keys],
                 **({"cursor": keys[-1]} if keys else {})})
 
+        if url.path == "/blog/":
+            srv.blog_logins.add(self.headers["Authorization"])
+            if not srv.blog_works:
+                if query["rest_route"] == "/":
+                    return self.reply({"code": "incorrect_password"}, 401)
+                return self.reply({"code": "rest_invalid_param", "details": "rest_forbidden_status"}, 400)
+            if query["rest_route"] == "/":
+                return self.reply({"timezone_string": srv.blog_zone, "gmt_offset": -7})
+            assert query["rest_route"] == "/wp/v2/posts"
+            if self.command == "GET":
+                assert query["status"] == "any"
+                return self.reply([p for p in srv.blog if p["slug"] == query["slug"]])
+            srv.blog.append({**json.loads(raw), "id": len(srv.blog) + 1, "link": "http://blog/?p=1"})
+            return self.reply(srv.blog[-1], 201)
         if url.path.startswith("/alert/"):
             srv.alerts.append((raw, self.headers.get("Authorization")))
             self.send_response(204 if srv.alerts_work else 500)
@@ -156,6 +170,8 @@ class EndToEnd(unittest.TestCase):
         self.srv.activities, self.srv.streams = {}, None
         self.srv.alerts, self.srv.alerts_work = [], True
         self.srv.posts, self.srv.most_posts = {}, 99
+        self.srv.blog, self.srv.blog_logins, self.srv.blog_works = [], set(), True
+        self.srv.blog_zone = "America/Los_Angeles"
         self.add_activity(1)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
@@ -719,6 +735,108 @@ class EndToEnd(unittest.TestCase):
         self.srv.listens = []
         self.assertIn("nothing to post", self.cli("bluesky")[1])
 
+    def use_wordpress(self, posts, **activities):
+        lib = self.use_garmin(**activities)
+        self.config["wordpress"].update(
+            url=f"http://127.0.0.1:{self.srv.server_port}/blog", username="me", app_password="pw",
+            posts=posts)
+        return lib
+
+    def run_on(self, id, day, distance=5000, **extra):
+        """A run at noon UTC, on Strava and Garmin."""
+        start = int(datetime.fromisoformat(f"{day}T12:00:00+00:00").timestamp())
+        self.add_activity(id, start)
+        return self.garmin_activity(id + 100, start, **{
+            "activityName": "Oslo Running", "locationName": "Oslo", "distance": distance,
+            "duration": 1800.0, "averageHR": 151, "activityType": {"typeKey": "running"}, **extra})
+
+    def test_wordpress_weekly(self):
+        # START is Friday 2027-01-15.
+        self.srv.activities.clear()
+        week = {"a": self.run_on(1, "2027-01-12"), "b": self.run_on(2, "2027-01-17", 6000),
+                "c": self.run_on(3, "2027-01-06", 4000), "d": self.run_on(4, "2027-01-18"),
+                "e": self.run_on(5, "2027-01-14", 9000)}
+        self.srv.activities[5]["private"] = True
+        self.use_wordpress("weekly", **week)
+        noon = int(datetime(2027, 1, 12, 12, tzinfo=timezone.utc).timestamp())
+        self.srv.listens = [listen(noon + 10, "A <b> [x]"), listen(noon + 300, "Two")]
+        six = int(datetime(2027, 1, 18, 14, tzinfo=timezone.utc).timestamp())  # 6:00 on the blog
+        self.poll(START)
+        self.poll(six - 60)
+        self.assertEqual(self.srv.blog, [])
+        self.srv.blog_works = False
+        self.poll(six + 60)
+        self.srv.blog_works = True
+        self.poll(six + 360)
+        [post] = self.srv.blog
+        self.assertEqual(post["title"], "My week in songs: January 11–17, 2027")
+        self.assertEqual((post["status"], post["slug"]), ("draft", "my-week-2027-01-11"))
+        text = post["content"]
+        self.assertIn("<strong>Running:</strong> 2 runs, 11.0 km in 1:00:00</p>", text)
+        self.assertIn("<td>Distance</td><td>11.0 km</td><td>4.0 km</td>", text)
+        self.assertIn("<td>Average pace</td><td>5:27 /km</td><td>7:30 /km</td>", text)
+        self.assertIn("<strong>Longest run:</strong> 6.0 km on Sunday", text)
+        self.assertIn("Tuesday: Running (5.0 km)", text)
+        self.assertIn("<li>A &lt;b&gt; &#91;x] – Artist</li>", text)
+        for private in ("Oslo", "151", "heart", "Thursday"):
+            self.assertNotIn(private, text)
+        self.assertEqual(self.srv.blog_logins, {"Basic bWU6cHc="})
+        self.srv.blog.clear()  # deleted by hand: it doesn't come back
+        self.poll(six + 9000)
+        self.assertEqual(self.srv.blog, [])
+        self.poll(six + 21 * 86400)  # nothing in the last week: no post
+        self.assertEqual(self.srv.blog, [])
+
+    def test_wordpress_first_week_and_health(self):
+        self.srv.activities.clear()
+        self.use_wordpress("weekly", a=self.run_on(1, "2027-01-12"))
+        self.config["wordpress"].update(health=True, status="publish")
+        self.srv.blog_zone = ""  # set as an offset from UTC
+        self.poll(START)
+        self.poll(int(datetime(2027, 1, 18, 13, 1, tzinfo=timezone.utc).timestamp()))
+        [post] = self.srv.blog
+        self.assertEqual((post["title"], post["status"]), ("My week: January 11–17, 2027", "publish"))
+        self.assertIn("<td>Average heart rate</td><td>151 bpm</td></tr>", post["content"])
+        self.assertNotIn("Last week", post["content"])
+
+    def test_wordpress_each(self):
+        self.use_wordpress("each", a=self.garmin_activity(
+            7, START, activityName="Oslo Running", distance=5000, duration=3600.0, elevationGain=80,
+            activityType={"typeKey": "running"}))
+        self.srv.listens = [listen(START + 10, "One"), listen(START + 300, "Two")]
+        self.poll(START)
+        self.poll(END + 700)
+        self.assertEqual(self.srv.blog, [])
+        self.poll(END + 3700)
+        self.poll(END + 9000)
+        [post] = self.srv.blog
+        self.assertEqual(post["title"], "Running (5.0 km)")
+        self.assertRegex(post["slug"], "^running-2027-01-15-[0-9a-f]{8}$")
+        self.assertIn("<strong>Climbing:</strong> 80 m", post["content"])
+        self.assertIn("<li>Two – Artist</li>", post["content"])
+
+    def test_wordpress_command(self):
+        self.srv.activities.clear()
+        self.use_wordpress("weekly", a=self.run_on(1, "2027-01-12"))
+        noon = int(datetime(2027, 1, 12, 12, tzinfo=timezone.utc).timestamp())
+        self.srv.listens = [listen(noon + 10, "One")]
+        out = self.cli("wordpress", "2027-01-15")[1]
+        self.assertIn("# My week in songs: January 11–17, 2027", out)
+        self.assertIn("nothing was sent", out)
+        self.assertIn("1. One – Artist", self.cli("wordpress", "1")[1])
+        self.assertIn("nothing to post", self.cli("wordpress", "2026-06-01")[1])
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.srv.blog_works = False
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertLogs() as caught:
+                app.log.warning("so that there is something to catch")
+                self.assertEqual(self.cli("wordpress", "1", "--post")[0], 1)
+            self.assertIn("didn't accept the username and app password", err.getvalue() + str(caught.output))
+            self.srv.blog_works = True
+            self.assertIn("Added as a draft", self.cli("wordpress", "1", "--post")[1])
+            self.assertIn("Already there", self.cli("wordpress", "1", "--post")[1])
+        self.assertEqual(len(self.srv.blog), 1)
+
     def test_undo_is_not_undone_by_the_service(self):
         lib = self.use_garmin(a=self.garmin_activity(7, START))
         self.config["titles"]["enabled"] = True
@@ -1181,6 +1299,18 @@ class Config(unittest.TestCase):
                 return app.load_config(path)
 
     ENV = {"STRAVA_CLIENT_ID": "1", "STRAVA_CLIENT_SECRET": "s", "MALOJA_URL": "http://m"}
+
+    def test_wordpress_settings(self):
+        login = dict(self.ENV, GARMIN_ENABLED="true", WORDPRESS_URL="https://b.example",
+                     WORDPRESS_USERNAME="u", WORDPRESS_APP_PASSWORD="p")
+        self.load(**login)
+        for error, change in (
+            ("needs", {"WORDPRESS_USERNAME": ""}), ("https", {"WORDPRESS_URL": "http://b.example"}),
+            ("weekly or each", {"WORDPRESS_POSTS": "daily"}), ("draft", {"WORDPRESS_STATUS": "x"}),
+            ("Garmin's data", {"GARMIN_ENABLED": ""}),
+        ):
+            with self.assertRaisesRegex(app.ConfigError, error):
+                self.load(**{**login, **change})
 
     def test_folders_from_before_the_rename(self):
         with tempfile.TemporaryDirectory() as folder:

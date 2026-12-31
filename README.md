@@ -17,6 +17,8 @@ If you like, it can also:
 - [replace titles like "Morning Run"](#new-titles-optional) with a song you played
 - [add songs to older activities](#add-songs-to-older-activities)
 - [post new activities on Bluesky](#bluesky-posts-optional)
+- [write a weekly roundup](#wordpress-posts-optional), or a post for each activity, on your
+  WordPress blog
 - [alert you](#alerts-optional) through ntfy or Discord when something stops working
 
 It runs in the background, watches for new Strava activities, and looks up your
@@ -126,6 +128,8 @@ in both, the variable wins.
 | Units, `km` or `mi` | `units` under `[titles]` | `TITLES_UNITS` |
 | Pace for each song | `pace` under `[format]` | `FORMAT_PACE` |
 | Bluesky posts | `handle` and `app_password` under `[bluesky]` | `BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD` |
+| WordPress posts | `url`, `username` and `app_password` under `[wordpress]` | `WORDPRESS_URL`, `WORDPRESS_USERNAME`, `WORDPRESS_APP_PASSWORD` |
+| Weekly roundup or each activity | `posts` under `[wordpress]` | `WORDPRESS_POSTS` |
 | Alerts | `url` under `[alerts]` | `ALERTS_URL` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
@@ -263,6 +267,49 @@ A post isn't changed or deleted afterwards, not even by `undo`. For only the fir
 without the list, set `full_list = false`. To help others find this program, set
 `credit = true`: the last reply then ends with a link to it.
 
+## WordPress posts (optional)
+
+Write about your activities on your own WordPress blog: a roundup of each week, or a post
+for each activity. A roundup has your totals, a comparison with the week before, highlights
+such as your fastest song, and the songs of each activity:
+
+    My week in songs: October 5–11, 2026
+
+    Running: 2 runs, 5.6 miles in 1:11:01
+    Walking: 1 walk, 1.2 miles in 31:40
+
+                   This week   Last week
+    Distance       5.6 miles   3.7 miles
+    Average pace   12:39 /mi   13:25 /mi
+
+    Fastest song: Way Away – Yellowcard (11:08 /mi)
+    Most played: Yellowcard (4 songs), MxPx (3), Paramore (2)
+
+1. Turn on [Garmin Connect notes](#garmin-connect-notes-optional). The posts are made from
+   Garmin's data, as Strava doesn't allow passing its data on.
+2. See what last week's roundup would look like. This sends nothing to WordPress. You can
+   add a day in another week, such as `2026-10-05`, or an activity's ID for a post about
+   just that one:
+
+       docker exec activity-soundtrack activity-soundtrack wordpress
+
+3. In WordPress, add a user for this with the role Author, so that this login can't change
+   your settings or other people's posts. On that user's profile page, add an application
+   password. WordPress offers them only on `https` addresses.
+4. Set `url`, `username` and `app_password` under `[wordpress]`, then restart.
+
+Roundups cover Monday to Sunday and are written on Monday at 6:00 in your blog's timezone,
+starting with the week in which you turn this on. For a post about each activity with songs,
+an hour after it ends, set `posts = "each"`.
+
+Posts are saved as drafts for you to read and publish. To publish them right away, set
+`status = "publish"`. A post is written once and not changed afterwards, so you can edit or
+delete it. To add an older one, use `--post` with the command above.
+
+Activities that not everyone can see on Strava are left out, also from the totals. So are the
+place and the time of day. Heart rate and calories are only added with `health = true`, and
+`compare = false` leaves out the week before.
+
 ## How it behaves
 
 - Only activities that start after you ran `auth` are handled automatically. For
@@ -341,7 +388,6 @@ when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
 Ideas, not promises. First in line:
 
-- Share an activity on WordPress, as a post for each activity or a weekly one
 - Get songs from [Koito](https://github.com/gabehf/Koito)
 
 Maybe later:

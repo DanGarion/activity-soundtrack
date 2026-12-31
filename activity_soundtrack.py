@@ -8,10 +8,12 @@ Needs Python 3.11+ (Debian 12 "bookworm" or newer), or 3.12+ for Garmin.
 """
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import getpass
 import hashlib
+import html
 import itertools
 import json
 import logging
@@ -26,8 +28,10 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zoneinfo
 import zlib
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as clock_time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -119,6 +123,16 @@ DEFAULTS = {
         "app_password": "",
         "delay_minutes": 60,
         "full_list": True,
+        "credit": False,
+    },
+    "wordpress": {
+        "url": "",
+        "username": "",
+        "app_password": "",
+        "posts": "weekly",
+        "status": "draft",
+        "compare": True,
+        "health": False,
         "credit": False,
     },
     "alerts": {
@@ -242,6 +256,19 @@ def load_config(path):
     if config["bluesky"]["handle"] and not config["garmin"]["enabled"]:
         raise ConfigError(
             f"Bluesky posts are made from Garmin's data, so also set {setting('garmin', 'enabled')}"
+        )
+    blog = config["wordpress"]
+    if len({bool(blog[key]) for key in ("url", "username", "app_password")}) != 1:
+        raise ConfigError("WordPress needs 'url', 'username' and 'app_password' in [wordpress]")
+    if blog["url"] and not blog["url"].startswith("https://"):
+        raise ConfigError(f"{setting('wordpress', 'url')} should start with https://")
+    if blog["posts"] not in ("weekly", "each"):
+        raise ConfigError(f"{setting('wordpress', 'posts')} must be weekly or each")
+    if blog["status"] not in ("draft", "publish"):
+        raise ConfigError(f"{setting('wordpress', 'status')} must be draft or publish")
+    if blog["url"] and not config["garmin"]["enabled"]:
+        raise ConfigError(
+            f"WordPress posts are made from Garmin's data, so also set {setting('garmin', 'enabled')}"
         )
     try:
         config["format"]["line"].format(n=1, artist="a", title="t")
@@ -434,6 +461,16 @@ class NoGarminMatch(ApiError):
         super().__init__("no Garmin activity with the same start time")
 
 
+def closest(matches, start):
+    """The Garmin activity that started at `start`, give or take a few minutes, or None."""
+
+    def gap(match):
+        return abs(utc_timestamp(match["startTimeGMT"]) - start), match["activityId"]
+
+    match = min(matches, default=None, key=gap)
+    return match if match and gap(match)[0] <= GARMIN_START_GAP else None
+
+
 class Garmin:
     """Garmin Connect, through the unofficial garminconnect package."""
 
@@ -492,22 +529,18 @@ class Garmin:
     def save_login(self, api):
         api.client.dump(self.token_dir)
 
+    def between(self, first, last):
+        """Activities by local date, both days included."""
+        found = self._call(
+            lambda api: api.get_activities_by_date(first.isoformat(), last.isoformat())
+        )
+        return [a for a in found if a.get("startTimeGMT")]
+
     def find(self, start):
         """The Garmin activity that started closest to `start`, or None."""
         # Garmin filters by local date; a day either side covers any timezone.
-        first, last = (
-            datetime.fromtimestamp(start + days * 86400, timezone.utc).strftime("%Y-%m-%d")
-            for days in (-1, 1)
-        )
-        found = self._call(
-            lambda api: [
-                (abs(utc_timestamp(a["startTimeGMT"]) - start), a["activityId"], a)
-                for a in api.get_activities_by_date(first, last)
-                if a.get("startTimeGMT")
-            ]
-        )
-        gap, _, activity = min(found, default=(GARMIN_START_GAP + 1, 0, None), key=lambda f: f[:2])
-        return activity if gap <= GARMIN_START_GAP else None
+        day = datetime.fromtimestamp(start, timezone.utc).date()
+        return closest(self.between(day - timedelta(days=1), day + timedelta(days=1)), start)
 
     def streams(self, match):
         """Measurements in the same form as Strava's, with Unix seconds as the time."""
@@ -1236,6 +1269,8 @@ def new_title(config, strava, activity, songs, state, fastest=None):
 # --- Bluesky -----------------------------------------------------------------
 
 POST_LENGTH = 300
+POST_DELAY = 3600
+ROUNDUP_TIME = clock_time(6)
 CREDIT_LINK = "github.com/DanGarion/activity-soundtrack"
 CREDIT = f"Made with Activity Soundtrack: {CREDIT_LINK}"
 VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
@@ -1245,6 +1280,21 @@ def shorten(text, longest):
     return text if len(text) <= longest else text[: longest - 1].rstrip() + "…"
 
 
+def clock(seconds):
+    minutes, seconds = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+
+
+def public_title(config, match, description):
+    """Our own title, or a plain one, as Garmin's has the place in it."""
+    title, sport = one_line(match.get("activityName") or ""), garmin_sport(match)
+    metres = match.get("distance") or 0
+    if is_our_title(config, title, sport, metres, description):
+        return title
+    return f"{sport} ({distance_text(metres, config['titles']['units'])})" if metres else sport
+
+
 def compose_posts(config, match, description, songs, streams):
     """The posts for a Garmin activity: one about it, then the song list as replies.
 
@@ -1252,19 +1302,14 @@ def compose_posts(config, match, description, songs, streams):
     The place and the time of day are left out on purpose.
     """
     units, activity = config["titles"]["units"], as_strava(match)
-    sport, metres, seconds = garmin_sport(match), match["distance"], match.get("duration")
+    metres, seconds = match["distance"], match.get("duration")
     distance = distance_text(metres, units)
     paces, marks = rate_songs(activity, units, songs, streams, 0)
 
-    title = one_line(match.get("activityName") or "")
-    if not is_our_title(config, title, sport, metres, description):
-        title = f"{sport} ({distance})"  # Garmin's own has the place in it
-
+    title = public_title(config, match, description)
     summary = f"{VERBS[activity['sport_type']]} {distance}"
     if seconds:
-        minutes, rest = divmod(round(seconds), 60)
-        hours, minutes = divmod(minutes, 60)
-        summary += f" in {f'{hours}:{minutes:02}' if hours else minutes}:{rest:02}"
+        summary += f" in {clock(seconds)}"
         if config["format"]["pace"]:
             summary += f" ({speed_text(activity, metres / seconds, units)})"
     summary += f" with {len(songs)} song{'s' if len(songs) > 1 else ''}"
@@ -1422,6 +1467,364 @@ def share_on_bluesky(config, garmin, activity, songs):
     match, posts = posts_for(config, garmin, activity, songs)
     if posts and Bluesky(config).share(match, posts):
         log.info("%s: posted on Bluesky", label)
+
+
+# --- WordPress ---------------------------------------------------------------
+
+GROUPS = {  # sport: (heading, one, several)
+    "Run": ("Running", "run", "runs"),
+    "Walk": ("Walking", "walk", "walks"),
+    "Hike": ("Hiking", "hike", "hikes"),
+    "Ride": ("Cycling", "ride", "rides"),
+}
+
+
+class Totals:
+    """What some Garmin activities of one sport add up to."""
+
+    def __init__(self, matches, sport):
+        def total(key):
+            return sum(m.get(key) or 0 for m in matches)
+
+        self.sport, self.count = sport, len(matches)
+        self.metres = total("distance") if sport in GROUPS else 0
+        self.seconds, self.climb, self.calories = map(total, ("duration", "elevationGain", "calories"))
+        beats = [(m["averageHR"], m.get("duration") or 0) for m in matches if m.get("averageHR")]
+        weight = sum(t for _, t in beats)
+        self.heart = sum(b * t for b, t in beats) / weight if weight else 0
+
+    def rows(self, config):
+        """{what: value as text}, without what isn't known."""
+        units = config["titles"]["units"]
+        rows = {"Distance": long_distance(self.metres, units) if self.metres else None}
+        rows["Time"] = clock(self.seconds) if self.seconds else None
+        if self.metres and self.seconds:
+            label = "Average speed" if self.sport == "Ride" else "Average pace"
+            rows[label] = speed_text({"sport_type": self.sport}, self.metres / self.seconds, units)
+        if self.metres and self.climb:
+            rows["Climbing"] = (
+                f"{self.climb / 0.3048:,.0f} ft" if units == "mi" else f"{self.climb:,.0f} m"
+            )
+        if config["wordpress"]["health"]:
+            rows["Average heart rate"] = f"{self.heart:.0f} bpm" if self.heart else None
+            rows["Calories"] = f"{self.calories:,.0f}" if self.calories else None
+        return {what: value for what, value in rows.items() if value}
+
+
+def long_distance(metres, units):
+    return f"{metres / 1609.344:,.1f} miles" if units == "mi" else f"{metres / 1000:,.1f} km"
+
+
+def local_day(match):
+    return date.fromisoformat((match.get("startTimeLocal") or match["startTimeGMT"])[:10])
+
+
+def sport_of(match):
+    """'Run', or Garmin's own name for sports that are only timed."""
+    return as_strava(match)["sport_type"] or garmin_sport(match) or "Other"
+
+
+def song_items(config, garmin, match, songs):
+    """(the songs as text, (speed, song) of the fastest or None)"""
+    streams = garmin.streams(match) if config["format"]["pace"] and match.get("distance") else {}
+    paces, marks = rate_songs(as_strava(match), config["titles"]["units"], songs, streams, 0)
+    items = [
+        f"{song.title} – {song.artist}"
+        + (f" ({paces[i]})" if paces[i] else "")
+        + (f" {marks[i]}" if i in marks else "")
+        for i, song in enumerate(songs)
+    ]
+    speeds = [(v, i) for i, v in enumerate(song_speeds(streams, 0, songs)) if v and paces[i]]
+    return items, (max(speeds)[0], songs[max(speeds)[1]]) if speeds else None
+
+
+# A post is a list of parts: ("heading", text), ("lines", [(bold, plain), ...]),
+# ("table", rows with the first as header or None), ("songs", [text, ...]) or ("credit",).
+
+
+def compose_article(config, garmin, match, songs):
+    """(title, address, parts) of a post for one Garmin activity.
+
+    Like the Bluesky posts, it has nothing from Strava, and not the place or time of day.
+    """
+    title = public_title(config, match, garmin.description(match["activityId"]))
+    digest = hashlib.sha256(str(match["activityId"]).encode()).hexdigest()[:8]
+    slug = f"{garmin_sport(match).lower().replace(' ', '-')}-{local_day(match)}-{digest}"
+    rows = Totals([match], sport_of(match)).rows(config)
+    parts = [("lines", [(f"{what}: ", value) for what, value in rows.items()])] if rows else []
+    parts += [("heading", "The songs I listened to")]
+    parts += [("songs", song_items(config, garmin, match, songs)[0])]
+    return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
+
+
+def compose_week(config, garmin, monday, days, before):
+    """(title, address, parts) of the roundup of a week.
+
+    `days` has (Garmin activity, songs) in order, and `before` the activities of last week.
+    """
+    units, sunday = config["titles"]["units"], monday + timedelta(days=6)
+    start = f"{monday:%B} {monday.day}" + (f", {monday.year}" if monday.year != sunday.year else "")
+    end = f"–{sunday.day}" if sunday.month == monday.month else f" – {sunday:%B} {sunday.day}"
+    played = [song for _, songs in days for song in songs]
+    title = f"My week{' in songs' if played else ''}: {start}{end}, {sunday.year}"
+
+    groups = {}
+    for match, _ in days:
+        groups.setdefault(sport_of(match), []).append(match)
+    totals = [Totals(matches, sport) for sport, matches in groups.items()]
+    # The sport with the most time, though not one without a distance if there's another.
+    totals.sort(key=lambda t: (not t.metres, -t.seconds))
+    lines = []
+    for t in totals:
+        name, one, several = GROUPS.get(t.sport, (t.sport, "session", "sessions"))
+        text = f"{t.count} {one if t.count == 1 else several}"
+        text += f", {long_distance(t.metres, units)}" if t.metres else ""
+        lines.append((f"{name}: ", text + (f" in {clock(t.seconds)}" if t.seconds else "")))
+    parts = [("lines", lines)]
+
+    main = totals[0]
+    now, earlier = main.rows(config), {}
+    if config["wordpress"]["compare"]:
+        matches = [m for m in before if sport_of(m) == main.sport]
+        earlier = Totals(matches, main.sport).rows(config) if matches else {}
+    if earlier:
+        table = [("", "This week", "Last week")]
+        table += [(what, value, earlier.get(what, "–")) for what, value in now.items()]
+    else:
+        table = [None, *now.items()]
+    if len(table) > 1:
+        name, _, several = GROUPS.get(main.sport, (main.sport, "", "sessions"))
+        parts += [("heading", f"{name} this week"), ("table", table)]
+
+    listed = {match["activityId"]: song_items(config, garmin, match, songs) for match, songs in days}
+    best = []
+    matches = [m for m in groups[main.sport] if (m.get("distance") or 0) >= 1000]
+    if main.sport in GROUPS and len(matches) > 1:
+        one = GROUPS[main.sport][1]
+        longest = max(matches, key=lambda m: m["distance"])
+        distance = long_distance(longest["distance"], units)
+        best.append((f"Longest {one}: ", f"{distance} on {local_day(longest):%A}"))
+        timed = [m for m in matches if m.get("duration")]
+        if timed:
+            fastest = max(timed, key=lambda m: m["distance"] / m["duration"])
+            pace = Totals([fastest], main.sport).rows(config)
+            pace = pace.get("Average pace") or pace["Average speed"]
+            best.append((f"Fastest {one}: ", f"{pace} on {local_day(fastest):%A}"))
+    songs = [listed[m["activityId"]][1] for m in groups[main.sport]]
+    if any(songs):
+        speed, song = max(filter(None, songs), key=lambda s: s[0])
+        pace = speed_text({"sport_type": main.sport}, speed, units)
+        best.append(("Fastest song: ", f"{song.title} – {song.artist} ({pace})"))
+    counts = {}
+    for song in played:
+        counts[song.artist] = counts.get(song.artist, 0) + 1
+    artists = sorted((a for a in counts if counts[a] > 1), key=lambda a: -counts[a])[:3]
+    if artists:
+        first, *others = (f"{a} ({counts[a]}{'' if n else ' songs'})" for n, a in enumerate(artists))
+        best.append(("Most played: ", ", ".join([first, *others])))
+    if best:
+        parts += [("heading", "Highlights"), ("lines", best)]
+
+    for match, songs in days:
+        if songs:
+            distance = match.get("distance") if sport_of(match) in GROUPS else 0
+            text = f"{local_day(match):%A}: {garmin_sport(match)}"
+            parts.append(("heading", text + (f" ({distance_text(distance, units)})" if distance else "")))
+            rows = Totals([match], sport_of(match)).rows(config)
+            pace = rows.get("Average pace") or rows.get("Average speed")
+            if "Time" in rows:
+                parts.append(("lines", [("", rows["Time"] + (f" ({pace})" if pace else ""))]))
+            parts.append(("songs", listed[match["activityId"]][0]))
+    return title, f"my-week-{monday}", parts + [("credit",)] * config["wordpress"]["credit"]
+
+
+def as_text(parts):
+    """For the preview."""
+    out = []
+    for kind, *content in parts:
+        if kind == "heading":
+            out.append(f"## {content[0]}")
+        elif kind == "lines":
+            out.append("\n".join(bold + plain for bold, plain in content[0]))
+        elif kind == "table":
+            rows = [row for row in content[0] if row]
+            widths = [max(len(row[i]) for row in rows) + 3 for i in range(len(rows[0]))]
+            out.append("\n".join("".join(map(str.ljust, row, widths)).rstrip() for row in rows))
+        elif kind == "songs":
+            out.append("\n".join(f"{n}. {text}" for n, text in enumerate(content[0], 1)))
+        else:
+            out.append(CREDIT)
+    return "\n\n".join(out)
+
+
+def as_blocks(parts):
+    """For WordPress's editor."""
+
+    def safe(text):  # square brackets could start a shortcode
+        return html.escape(text, quote=False).replace("[", "&#91;")
+
+    def block(name, content, settings=""):
+        return f"<!-- wp:{name} {settings}{' ' if settings else ''}-->\n{content}\n<!-- /wp:{name} -->"
+
+    def cells(row, tag):
+        return "<tr>" + "".join(f"<{tag}>{safe(cell)}</{tag}>" for cell in row) + "</tr>"
+
+    out = []
+    for kind, *content in parts:
+        if kind == "heading":
+            out.append(block("heading", f'<h2 class="wp-block-heading">{safe(content[0])}</h2>'))
+        elif kind == "lines":
+            lines = (
+                (f"<strong>{safe(bold.strip())}</strong> " if bold else "") + safe(plain)
+                for bold, plain in content[0]
+            )
+            out.append(block("paragraph", f"<p>{'<br>'.join(lines)}</p>"))
+        elif kind == "table":
+            head, *rows = content[0]
+            head = f"<thead>{cells(head, 'th')}</thead>" if head else ""
+            body = "".join(cells(row, "td") for row in rows)
+            table = f"<table>{head}<tbody>{body}</tbody></table>"
+            figure = f'<figure class="wp-block-table">{table}</figure>'
+            out.append(block("table", figure, '{"hasFixedLayout":false}'))
+        elif kind == "songs":
+            items = "\n\n".join(block("list-item", f"<li>{safe(text)}</li>") for text in content[0])
+            items = f'<ol class="wp-block-list">{items}</ol>'
+            out.append(block("list", items, '{"ordered":true}'))
+        else:
+            link = f'<a href="https://{CREDIT_LINK}">Activity Soundtrack</a>'
+            out.append(block("paragraph", f"<p>Made with {link}</p>"))
+    return "\n\n".join(out)
+
+
+class WordPress:
+    def __init__(self, config):
+        self.settings = config["wordpress"]
+
+    def _call(self, method, route, query=None, data=None):
+        login = f"{self.settings['username']}:{self.settings['app_password']}"
+        headers = {"Authorization": "Basic " + base64.b64encode(login.encode()).decode()}
+        if data:
+            headers["Content-Type"] = "application/json"
+        try:
+            # This form of the address works whatever the blog's permalinks look like.
+            return http_json(
+                method,
+                self.settings["url"].rstrip("/") + "/",
+                query={"rest_route": route, **(query or {})},
+                body=json.dumps(data).encode() if data else None,
+                headers=headers,
+            )
+        except ApiError as e:
+            # Asking for drafts without a valid login is answered with 400 and this code.
+            if e.status in (401, 403) or "rest_forbidden_status" in str(e):
+                raise AuthError(
+                    f"WordPress didn't accept the username and app password, or that user "
+                    f"may not write posts ({e})"
+                ) from e
+            raise
+
+    def zone(self):
+        site = self._call("GET", "/", {"_fields": "timezone_string,gmt_offset"})
+        try:
+            return zoneinfo.ZoneInfo(site["timezone_string"])
+        except (KeyError, ValueError, OSError, zoneinfo.ZoneInfoNotFoundError):
+            return timezone(timedelta(hours=float(site.get("gmt_offset") or 0)))
+
+    def add(self, title, slug, parts):
+        """(its address, whether it's new). The slug makes sure that it's added only once."""
+        query = {"slug": slug, "status": "any", "_fields": "id,link"}
+        found = self._call("GET", "/wp/v2/posts", query)
+        if found:
+            return found[0]["link"], False
+        data = {
+            "title": html.escape(title, quote=False),
+            "slug": slug,
+            "status": self.settings["status"],
+            "content": as_blocks(parts),
+        }
+        post = self._call("POST", "/wp/v2/posts", data=data)
+        if not isinstance(post, dict) or "id" not in post:
+            raise ApiError("WordPress didn't confirm the post; is 'url' its exact address?")
+        return post["link"], True
+
+
+def article_for(config, garmin, activity, songs):
+    match = garmin.find(activity_window(activity)[0])
+    if not match:
+        raise NoGarminMatch
+    return compose_article(config, garmin, match, songs)
+
+
+def share_on_wordpress(config, garmin, activity, songs):
+    label = name_of(activity)
+    if not is_public(activity):
+        log.info("%s: not added to WordPress, as not everyone can see it on Strava", label)
+        return
+    link, new = WordPress(config).add(*article_for(config, garmin, activity, songs))
+    if new:
+        log.info("%s: added to WordPress as %s: %s", label, post_kind(config), link)
+
+
+def post_kind(config):
+    return "a draft" if config["wordpress"]["status"] == "draft" else "a post"
+
+
+def week_for(config, strava, garmin, monday):
+    """The roundup of the week from this Monday, or None if there was nothing."""
+    first, last = monday - timedelta(days=7), monday + timedelta(days=6)
+    midnight = datetime(first.year, first.month, first.day, tzinfo=timezone.utc).timestamp()
+    # Dates are local, so ask for a day more on each side.
+    activities = strava.activities_between(midnight - 86400, midnight + 15 * 86400)
+    matches = garmin.between(first - timedelta(days=1), last + timedelta(days=1))
+    wanted, found = config["service"]["sport_types"], {}
+    for activity in sorted(activities, key=activity_window):
+        match = closest(matches, activity_window(activity)[0])
+        if (
+            match
+            and is_public(activity)
+            and (not wanted or activity.get("sport_type") in wanted)
+            and first <= local_day(match) <= last
+        ):
+            found.setdefault(match["activityId"], (match, activity))
+    this_week = [(m, activity_songs(config, a)) for m, a in found.values() if local_day(m) >= monday]
+    if not this_week:
+        return None
+    before = [m for m, _ in found.values() if local_day(m) < monday]
+    return compose_week(config, garmin, monday, this_week, before)
+
+
+def monday_of(day):
+    return day - timedelta(days=day.weekday())
+
+
+def weekly_roundup(config, state, strava, garmin, now):
+    """Once a week is over, add its roundup. Mondays at 6:00, so late listens are in."""
+    record = state.data["wordpress"]
+    if now < record.get("due", 0):
+        return False
+    blog = WordPress(config)
+    zone = blog.zone()
+    this_monday = monday_of(datetime.fromtimestamp(now, zone).date())
+    if "week" in record:
+        due = this_monday - timedelta(days=7)
+        if datetime.fromtimestamp(now, zone) < datetime.combine(this_monday, ROUNDUP_TIME, zone):
+            due -= timedelta(days=7)
+        # After a long break, only the last week is still worth a post.
+        if due >= date.fromisoformat(record["week"]):
+            article = week_for(config, strava, garmin, due)
+            if article:
+                link, new = blog.add(*article)
+                if new:
+                    log.info("added the week of %s to WordPress as %s: %s", due, post_kind(config), link)
+            else:
+                log.info("nothing to add to WordPress for the week of %s", due)
+            record["week"] = (due + timedelta(days=7)).isoformat()
+    else:
+        record["week"] = this_monday.isoformat()
+    after = date.fromisoformat(record["week"]) + timedelta(days=7)
+    record["due"] = int(datetime.combine(after, ROUNDUP_TIME, zone).timestamp())
+    state.save()
+    return True
 
 
 # --- alerts ------------------------------------------------------------------
@@ -1587,7 +1990,20 @@ def poll(config, state, now=None):
         state.data.setdefault("bluesky_since", int(now))
     else:
         state.data.pop("bluesky_since", None)
+    # The same for WordPress.
+    weekly = config["wordpress"]["posts"] == "weekly"
+    if config["wordpress"]["url"]:
+        state.data.setdefault("wordpress", {"since": int(now)})
+    else:
+        state.data.pop("wordpress", None)
     entries = state.data["activities"]
+    outlets = []  # (name, key in the entry, since when, delay, how to post)
+    if config["bluesky"]["handle"]:
+        delay = config["bluesky"]["delay_minutes"] * 60
+        outlets.append(("Bluesky", "shared", state.data["bluesky_since"], delay, share_on_bluesky))
+    if config["wordpress"]["url"] and not weekly:
+        since = state.data["wordpress"]["since"]
+        outlets.append(("WordPress", "blogged", since, POST_DELAY, share_on_wordpress))
 
     activities = strava.activities(listed_since(config, state, now))
     results = {}  # the last error, or None if it worked, by what was tried
@@ -1660,23 +2076,20 @@ def poll(config, state, now=None):
                     results["Garmin"] = e
                 if isinstance(e, (AuthError, RateLimited)):
                     garmin = None  # no point trying the others this time
-        if (
-            config["bluesky"]["handle"]
-            and songs
-            and garmin
-            and not entry.get("shared")
-            and start >= state.data["bluesky_since"]
-            and (now >= end + config["bluesky"]["delay_minutes"] * 60 or last_check)
-        ):
+        for outlet, key, since, delay, share in outlets:
+            if not songs or not garmin or entry.get(key) or start < since:
+                continue
+            if now < end + delay and not last_check:
+                continue
             try:
-                share_on_bluesky(config, garmin, activity, songs)
-                entry["shared"] = True
-                results.setdefault("Bluesky", None)
+                share(config, garmin, activity, songs)
+                entry[key] = True
+                results.setdefault(outlet, None)
             except NoGarminMatch:
                 pass
             except ApiError as e:
-                log.warning("%s: not posted on Bluesky: %s", name, e)
-                results["Bluesky"] = e
+                log.warning("%s: not posted on %s: %s", name, outlet, e)
+                results[outlet] = e
         # Phones often submit listens late, so keep checking for a while.
         entry["next_check"] = int(now + svc["recheck_minutes"] * 60)
         if last_check:
@@ -1689,6 +2102,14 @@ def poll(config, state, now=None):
     for key in [k for k, e in entries.items() if e["first_seen"] < keep_after]:
         del entries[key]
     state.save()
+
+    if config["wordpress"]["url"] and weekly and garmin:
+        try:
+            if weekly_roundup(config, state, strava, garmin, now):
+                results["WordPress"] = None
+        except ApiError as e:
+            log.warning("no weekly roundup on WordPress yet: %s", e)
+            results["WordPress"] = e
 
     for what, error in results.items():
         if error:
@@ -1710,7 +2131,14 @@ def cmd_run(config, state_dir, args):
         next(section for section, key, _ in SOURCES if config[section][key]),
         "Strava and Garmin" if config["garmin"]["enabled"] else "Strava",
         ", making titles" if config["titles"]["enabled"] else "",
-        ", posting to Bluesky" if config["bluesky"]["handle"] else "",
+        "".join(
+            f", posting to {outlet}"
+            for outlet, on in (
+                ("Bluesky", config["bluesky"]["handle"]),
+                ("WordPress", config["wordpress"]["url"]),
+            )
+            if on
+        ),
         config["service"]["poll_minutes"],
     )
     while True:
@@ -2072,6 +2500,45 @@ def cmd_bluesky(config, state_dir, args):
             state.save()
 
 
+def week_or_id(text):
+    return int(text) if text.isdigit() else date.fromisoformat(text)
+
+
+def cmd_wordpress(config, state_dir, args):
+    if not config["garmin"]["enabled"]:
+        raise ConfigError("WordPress posts are made from Garmin's data, so turn on Garmin first")
+    if args.post and not config["wordpress"]["url"]:
+        raise ConfigError("set 'url', 'username' and 'app_password' in [wordpress] first")
+    what, today = args.what, datetime.now().date()
+    if what is None and config["wordpress"]["posts"] == "weekly":
+        what = monday_of(today) - timedelta(days=7)
+    with locked_state(state_dir) as state:
+        strava, garmin, public = Strava(config, state), Garmin(state_dir), True
+        if isinstance(what, date):
+            monday = monday_of(what)
+            article = week_for(config, strava, garmin, monday)
+            if not article:
+                print(f"No activities in the week of {monday}, so there is nothing to post.")
+                return
+            if args.post and monday + timedelta(days=7) > today:
+                raise ConfigError("that week isn't over yet")
+        else:
+            activity = strava.activity(what) if what else strava.latest_activity()
+            songs = activity_songs(config, activity) if activity else []
+            if not songs:
+                print("No songs found, so there is nothing to post.")
+                return
+            article, public = article_for(config, garmin, activity, songs), is_public(activity)
+        print(f"# {article[0]}\n\n{as_text(article[2])}\n")
+        if not public:
+            print("Not everyone can see this activity on Strava, so the service wouldn't post it.")
+        if not args.post:
+            print("Preview: nothing was sent to WordPress. Add --post to do that.")
+            return
+        link, new = WordPress(config).add(*article)
+        print(f"Added as {post_kind(config)}: {link}" if new else f"Already there: {link}")
+
+
 def cmd_test_alert(config, state_dir, args):
     if not config["alerts"]["url"]:
         raise ConfigError("set 'url' in [alerts] or ALERTS_URL first")
@@ -2140,6 +2607,13 @@ def main(argv=None):
     bluesky.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
     bluesky.add_argument("--post", action="store_true", help="also post it, for all to see")
     bluesky.set_defaults(func=cmd_bluesky)
+    wordpress = commands.add_parser("wordpress", help="show the WordPress post for a week or activity")
+    wordpress.add_argument(
+        "what", nargs="?", type=week_or_id, metavar="DATE_OR_ID",
+        help="a day in the week, such as 2026-10-05, or an activity id (default: the latest)",
+    )
+    wordpress.add_argument("--post", action="store_true", help="also add it to WordPress")
+    wordpress.set_defaults(func=cmd_wordpress)
     commands.add_parser("test-alert", help="send a test alert").set_defaults(func=cmd_test_alert)
     args = parser.parse_args(argv)
 

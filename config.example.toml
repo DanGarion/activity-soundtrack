@@ -84,6 +84,24 @@ units = "km"
 # End the replies with a link to this program.
 # credit = false
 
+[wordpress]
+# Write about your activities on your own WordPress blog. Needs [garmin], as the posts are
+# made from its data. See the README before turning it on.
+# url = "https://blog.example.com"
+# username = ""
+# An application password, from the user's profile page in WordPress.
+# app_password = ""
+# "weekly" for a roundup every Monday, or "each" for a post about each activity with songs.
+# posts = "weekly"
+# "draft" to read them first, or "publish".
+# status = "draft"
+# Compare the totals with the week before.
+# compare = true
+# Add your average heart rate and calories.
+# health = false
+# End with a link to this program.
+# credit = false
+
 [alerts]
 # Get a message when a login expires, or when something else fails for hours.
 # An ntfy topic, e.g. "https://ntfy.sh/a-name-nobody-can-guess", or a Discord webhook.
