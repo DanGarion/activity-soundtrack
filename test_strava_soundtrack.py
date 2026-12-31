@@ -665,6 +665,19 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 12000)
         self.assertEqual(self.texts(), [])
 
+    def test_bluesky_credit(self):
+        self.use_bluesky()
+        self.config["bluesky"]["credit"] = True
+        self.poll(END + 3700)
+        *others, last = [post for _, post in sorted(self.srv.posts.items())]
+        self.assertTrue(last["text"].endswith(app.CREDIT))
+        [facet] = last["facets"]
+        part = last["text"].encode()[facet["index"]["byteStart"]:facet["index"]["byteEnd"]]
+        self.assertEqual("https://" + part.decode(), facet["features"][0]["uri"])
+        for post in others:
+            self.assertNotIn("facets", post)
+            self.assertNotIn("Made with", post["text"])
+
     def test_bluesky_continues_after_trouble(self):
         self.use_bluesky()
         self.srv.most_posts = 1
@@ -1025,7 +1038,13 @@ class Titles(unittest.TestCase):
         for length in range(3, 330, 9):  # long names never make a post too long
             for text in posts(*[(f"{i}" * length, f"{i}T" * length) for i in range(9)]):
                 self.assertLessEqual(len(text), 300)
+        config["bluesky"]["credit"] = True
+        for length in range(1, 60):
+            for text in posts(*[(f"{i}" * length, f"{i}T") for i in range(9)]):
+                self.assertLessEqual(len(text), 300)
         config["bluesky"]["full_list"] = False
+        self.assertEqual(posts(*names)[1:], [app.CREDIT])
+        config["bluesky"]["credit"] = False
         self.assertTrue(posts(*names)[0].endswith("by X, Y and Z."))
         self.assertEqual(len(posts(*names)), 1)
         self.assertIn("with 1 song by X.", posts(("X", "One"))[0])

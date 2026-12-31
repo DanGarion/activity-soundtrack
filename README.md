@@ -244,7 +244,8 @@ distance and songs are posted, and only if everyone can see them on Strava. To p
 yourself, add its ID and `--post` to the command above.
 
 A post isn't changed or deleted afterwards, not even by `undo`. For only the first post,
-without the list, set `full_list = false`.
+without the list, set `full_list = false`. To help others find this program, set
+`credit = true`: the last reply then ends with a link to it.
 
 ## How it behaves
 

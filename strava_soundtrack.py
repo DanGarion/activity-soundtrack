@@ -110,6 +110,7 @@ DEFAULTS = {
         "app_password": "",
         "delay_minutes": 60,
         "full_list": True,
+        "credit": False,
     },
     "alerts": {
         "url": "",
@@ -1226,6 +1227,8 @@ def new_title(config, strava, activity, songs, state, fastest=None):
 # --- Bluesky -----------------------------------------------------------------
 
 POST_LENGTH = 300
+CREDIT_LINK = "github.com/DanGarion/strava-soundtrack"
+CREDIT = f"Made with strava-soundtrack: {CREDIT_LINK}"
 VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
 
 
@@ -1292,6 +1295,11 @@ def compose_posts(config, match, description, songs, streams):
                 posts[-1] += "\n" + text
             else:
                 posts.append(text)
+    if config["bluesky"]["credit"]:  # at the end of the replies, never in the first post
+        if len(posts) > 1 and len(posts[-1]) + 2 + len(CREDIT) <= POST_LENGTH:
+            posts[-1] += "\n\n" + CREDIT
+        else:
+            posts.append(CREDIT)
     return posts
 
 
@@ -1368,6 +1376,16 @@ class Bluesky:
                 "createdAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                 .replace("+00:00", "Z"),
             }
+            if text.endswith(CREDIT):  # links only work if marked, by position in bytes
+                end = len(text.encode())
+                record["facets"] = [
+                    {
+                        "index": {"byteStart": end - len(CREDIT_LINK), "byteEnd": end},
+                        "features": [
+                            {"$type": "app.bsky.richtext.facet#link", "uri": f"https://{CREDIT_LINK}"}
+                        ],
+                    }
+                ]
             if root:
                 record["reply"] = {"root": root, "parent": parent}
             result = self._existing(key)

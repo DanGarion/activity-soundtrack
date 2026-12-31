@@ -72,8 +72,8 @@ units = "km"
 # pace = false
 
 [bluesky]
-# Post each new activity that everyone can see on Strava. Needs
-# [garmin], as the posts are made from its data. See the README before turning it on.
+# Post each new activity that everyone can see on Strava. Needs [garmin], as
+# the posts are made from its data. See the README before turning it on.
 # handle = "you.bsky.social"
 # From Bluesky's settings, under "Privacy and security", "App passwords".
 # app_password = ""
@@ -81,6 +81,8 @@ units = "km"
 # delay_minutes = 60
 # Add the whole song list in replies to the post.
 # full_list = true
+# End the replies with a link to this program.
+# credit = false
 
 [alerts]
 # Get a message when a login expires, or when something else fails for hours.
