@@ -1,7 +1,7 @@
 services:
-  strava-soundtrack:
-    image: ghcr.io/dangarion/strava-soundtrack:latest
-    container_name: strava-soundtrack
+  activity-soundtrack:
+    image: ghcr.io/dangarion/activity-soundtrack:latest
+    container_name: activity-soundtrack
     restart: unless-stopped
     init: true
     # Variables, set in your stack manager or a .env file:
@@ -26,8 +26,8 @@ services:
       ALERTS_URL: ${ALERTS_URL:-}
       SERVICE_LOG_EVERY_CHECK: ${SERVICE_LOG_EVERY_CHECK:-}
     volumes:
-      - ${APP_DIR:-.}/config:/etc/strava-soundtrack:ro
-      - ${APP_DIR:-.}/data:/var/lib/strava-soundtrack
+      - ${APP_DIR:-.}/config:/etc/activity-soundtrack:ro
+      - ${APP_DIR:-.}/data:/var/lib/activity-soundtrack
       # Only if your Maloja server uses a private certificate that this host trusts:
       # - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
     read_only: true

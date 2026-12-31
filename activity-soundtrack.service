@@ -4,12 +4,12 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-User=strava-soundtrack
-Group=strava-soundtrack
-ExecStart=/usr/local/bin/strava-soundtrack run
+User=activity-soundtrack
+Group=activity-soundtrack
+ExecStart=/usr/local/bin/activity-soundtrack run
 Restart=on-failure
 RestartSec=60
-StateDirectory=strava-soundtrack
+StateDirectory=activity-soundtrack
 StateDirectoryMode=0700
 UMask=0077
 

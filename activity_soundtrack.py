@@ -32,10 +32,19 @@ from pathlib import Path
 from typing import NamedTuple
 
 # Filled in when the image is built, or by install.sh.
-VERSION = os.environ.get("STRAVA_SOUNDTRACK_VERSION") or "dev"
-USER_AGENT = f"strava-soundtrack/{VERSION}"
-SERVICE_USER = "strava-soundtrack"
-DEFAULT_CONFIG = "/etc/strava-soundtrack/config.toml"
+VERSION = os.environ.get("ACTIVITY_SOUNDTRACK_VERSION") or "dev"
+USER_AGENT = f"activity-soundtrack/{VERSION}"
+SERVICE_USER = "activity-soundtrack"
+
+
+def existing(folder):
+    """The folder, or the one from before this program was renamed if only that is there."""
+    old = folder.replace("activity-", "strava-")
+    return old if os.path.isdir(old) and not os.path.isdir(folder) else folder
+
+
+DEFAULT_CONFIG = existing("/etc/activity-soundtrack") + "/config.toml"
+DEFAULT_STATE_DIR = existing("/var/lib/activity-soundtrack")
 REDIRECT_URI = "http://localhost/exchange_token"
 REQUIRED_SCOPES = {"activity:read_all", "activity:write"}
 
@@ -118,7 +127,7 @@ DEFAULTS = {
     },
 }
 
-log = logging.getLogger("strava-soundtrack")
+log = logging.getLogger("activity-soundtrack")
 
 
 def one_line(text):
@@ -358,13 +367,13 @@ class Strava:
         except ApiError as e:
             if e.status in (400, 401):
                 raise AuthError(
-                    f"Strava rejected the saved login; run 'strava-soundtrack auth' again ({e})"
+                    f"Strava rejected the saved login; run 'activity-soundtrack auth' again ({e})"
                 ) from e
             raise
 
     def _call(self, method, path, **kwargs):
         if not self.state.data["tokens"]:
-            raise AuthError("not connected to Strava yet; run 'strava-soundtrack auth'")
+            raise AuthError("not connected to Strava yet; run 'activity-soundtrack auth'")
         if self.state.data["tokens"]["expires_at"] < time.time() + 300:
             self._refresh()
         for retry in (True, False):
@@ -447,7 +456,7 @@ class Garmin:
             if self._api is None:
                 if not (Path(self.token_dir) / "garmin_tokens.json").exists():
                     raise AuthError(
-                        "not connected to Garmin yet; run 'strava-soundtrack garmin-auth'"
+                        "not connected to Garmin yet; run 'activity-soundtrack garmin-auth'"
                     )
                 api = library.Garmin()
                 # Refreshed logins are saved back to the same place.
@@ -461,7 +470,7 @@ class Garmin:
         except library.GarminConnectAuthenticationError as e:
             raise AuthError(
                 f"Garmin login failed: {e}. If this keeps happening, "
-                "run 'strava-soundtrack garmin-auth' again"
+                "run 'activity-soundtrack garmin-auth' again"
             ) from e
         except Exception as e:  # HTTP and network errors, or a changed response
             status = getattr(getattr(e, "response", None), "status_code", None)
@@ -1227,8 +1236,8 @@ def new_title(config, strava, activity, songs, state, fastest=None):
 # --- Bluesky -----------------------------------------------------------------
 
 POST_LENGTH = 300
-CREDIT_LINK = "github.com/DanGarion/strava-soundtrack"
-CREDIT = f"Made with strava-soundtrack: {CREDIT_LINK}"
+CREDIT_LINK = "github.com/DanGarion/activity-soundtrack"
+CREDIT = f"Made with Activity Soundtrack: {CREDIT_LINK}"
 VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
 
 
@@ -1424,12 +1433,12 @@ def send_alert(config, text):
     text = one_line(text)[:1000]
     if urllib.parse.urlsplit(url).hostname in ("discord.com", "discordapp.com"):
         body = json.dumps(
-            {"content": f"strava-soundtrack: {text}", "allowed_mentions": {"parse": []}}
+            {"content": f"Activity Soundtrack: {text}", "allowed_mentions": {"parse": []}}
         )
         headers = {"Content-Type": "application/json"}
     else:
         body = text
-        headers = {"Content-Type": "text/plain; charset=utf-8", "Title": "strava-soundtrack"}
+        headers = {"Content-Type": "text/plain; charset=utf-8", "Title": "Activity Soundtrack"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
     try:
@@ -2100,9 +2109,9 @@ def drop_root():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="strava-soundtrack", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="activity-soundtrack", description=__doc__.split("\n")[0])
     parser.add_argument("--config", default=DEFAULT_CONFIG)
-    parser.add_argument("--state-dir", default="/var/lib/strava-soundtrack")
+    parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("-v", "--verbose", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)

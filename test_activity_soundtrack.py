@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-import strava_soundtrack as app
+import activity_soundtrack as app
 
 START = 1_800_000_000
 END = START + 3600
@@ -210,7 +210,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_log_tells_the_story_once(self):
         def logged(now):
-            with self.assertLogs("strava-soundtrack", "DEBUG") as caught:
+            with self.assertLogs("activity-soundtrack", "DEBUG") as caught:
                 self.poll(now)
             return [r.getMessage() for r in caught.records if r.levelname == "INFO"]
 
@@ -329,7 +329,7 @@ class EndToEnd(unittest.TestCase):
             app.main(["--config", str(self.config_path), "--state-dir", str(self.dir),
                       "process", "--dry-run"])
         self.assertIn("1. Ti[31mtle 👩‍🎤 – Artist", out.getvalue())
-        with self.assertLogs("strava-soundtrack") as caught:
+        with self.assertLogs("activity-soundtrack") as caught:
             self.poll()
         shown = [out.getvalue().replace("\n", "")] + [r.getMessage() for r in caught.records]
         shown += [str(app.ApiError("bad\nERROR fake\x1b[2J")), self.description().replace("\n", "")]
@@ -342,7 +342,7 @@ class EndToEnd(unittest.TestCase):
         self.poll()
         self.assertEqual(self.srv.activities[1]["name"], "Morning Run")  # off by default
         self.config["titles"].update(enabled=True, units="mi")
-        with self.assertLogs("strava-soundtrack") as caught:
+        with self.assertLogs("activity-soundtrack") as caught:
             self.poll(END + 3000)
         self.assertEqual(self.srv.activities[1]["name"], "Running: Way Away (6.2 mi)")
         self.assertIn("'Morning Run' on Strava: renamed to 'Running: Way Away (6.2 mi)'",
@@ -502,7 +502,7 @@ class EndToEnd(unittest.TestCase):
         self.check(END + 12 * hour)
         self.check(END + 13 * hour)
         [text] = self.alerted()
-        self.assertIn("run 'strava-soundtrack auth' again", text)
+        self.assertIn("run 'activity-soundtrack auth' again", text)
 
     def test_alert_for_songs_and_garmin(self):
         base = f"http://127.0.0.1:{self.srv.server_port}"
@@ -1181,6 +1181,15 @@ class Config(unittest.TestCase):
                 return app.load_config(path)
 
     ENV = {"STRAVA_CLIENT_ID": "1", "STRAVA_CLIENT_SECRET": "s", "MALOJA_URL": "http://m"}
+
+    def test_folders_from_before_the_rename(self):
+        with tempfile.TemporaryDirectory() as folder:
+            new, old = f"{folder}/activity-soundtrack", f"{folder}/strava-soundtrack"
+            self.assertEqual(app.existing(new), new)
+            os.mkdir(old)
+            self.assertEqual(app.existing(new), old)
+            os.mkdir(new)
+            self.assertEqual(app.existing(new), new)
 
     def test_bluesky_settings(self):
         garmin = {"GARMIN_ENABLED": "true"}

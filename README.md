@@ -1,4 +1,4 @@
-# strava-soundtrack
+# Activity Soundtrack
 
 Adds the songs you listened to during an activity to its description on Strava,
 and optionally to its notes on Garmin Connect:
@@ -26,6 +26,9 @@ listens on one of:
 - your own [Maloja](https://github.com/krateng/maloja) server
 - [teal.fm](https://teal.fm)
 
+It was called strava-soundtrack before version 1.6. If you used it then, see
+[how to update](#update-from-strava-soundtrack).
+
 **Using Last.fm?** It isn't supported directly, because its API keys now need a paid
 Pro subscription. Instead, ListenBrainz can
 [import your Last.fm listens](https://listenbrainz.org/add-data/) for free. Listens
@@ -42,19 +45,19 @@ subscription for API access since June 2026.
 
 ## Install with Docker
 
-The image is `ghcr.io/dangarion/strava-soundtrack`, for 64-bit Intel and AMD
+The image is `ghcr.io/dangarion/activity-soundtrack`, for 64-bit Intel and AMD
 machines.
 
 1. As root, make a folder for the config and logins:
 
-       mkdir -p /opt/strava-soundtrack-docker/config /opt/strava-soundtrack-docker/data
-       cd /opt/strava-soundtrack-docker
+       mkdir -p /opt/activity-soundtrack-docker/config /opt/activity-soundtrack-docker/data
+       cd /opt/activity-soundtrack-docker
        chown -R 1000:1000 . && chmod 700 config data
 
 2. Choose how to [configure it](#configuration): with variables in step 3, or with
    a file:
 
-       curl -fsSL -o config/config.toml https://raw.githubusercontent.com/DanGarion/strava-soundtrack/main/config.example.toml
+       curl -fsSL -o config/config.toml https://raw.githubusercontent.com/DanGarion/activity-soundtrack/main/config.example.toml
        chown 1000:1000 config/config.toml && chmod 600 config/config.toml
 
 3. Deploy [compose.yaml](compose.yaml) with your stack manager, or with
@@ -62,34 +65,47 @@ machines.
 
    | Variable | Value |
    | --- | --- |
-   | `APP_DIR` | `/opt/strava-soundtrack-docker` |
+   | `APP_DIR` | `/opt/activity-soundtrack-docker` |
    | `PUID`, `PGID` | The folder's owner, if not 1000 |
    | Settings | Any from the table below, unless they are in the file |
 
 4. Connect to Strava. The browser can be on another computer:
 
-       docker exec -it strava-soundtrack strava-soundtrack auth
+       docker exec -it activity-soundtrack activity-soundtrack auth
 
 5. See the songs for your latest activity, without changing anything:
 
-       docker exec -it strava-soundtrack strava-soundtrack process --dry-run
+       docker exec -it activity-soundtrack activity-soundtrack process --dry-run
 
    Drop `--dry-run` to add them.
 
 If your Maloja server uses a private certificate, uncomment the line for it in
 `compose.yaml`.
 
-- **Logs:** `docker logs -f -t strava-soundtrack`. New activities, songs found and
+- **Logs:** `docker logs -f -t activity-soundtrack`. New activities, songs found and
   updates are logged. To see every check too, turn on `log_every_check`.
-- **After a change:** `docker restart strava-soundtrack` if it was in the file, or
+- **After a change:** `docker restart activity-soundtrack` if it was in the file, or
   redeploy if it was a variable.
 - **Updates:** pull the new image and redeploy. What changed is listed under
-  [Releases](https://github.com/DanGarion/strava-soundtrack/releases).
+  [Releases](https://github.com/DanGarion/activity-soundtrack/releases).
 - **Versions:** `latest` is the newest release. To choose when to upgrade, use a
   version such as `1.0.0` in `compose.yaml` instead, or `1.0` to get only fixes.
   `edge` is the unreleased code on `main`.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep
   it private.
+
+### Update from strava-soundtrack
+
+The program and its image have a new name since version 1.6. The old image gets no more
+updates. Your settings, logins and data stay as they are.
+
+- **Docker:** stop and remove the old container, for example with `docker rm -f
+  strava-soundtrack`. Then replace your stack's compose file with the new
+  [compose.yaml](compose.yaml), keep your variables, and deploy.
+- **Debian without Docker:** in your clone, `git pull` and `./install.sh`. It moves
+  everything to the new name.
+
+In your own scripts, change `strava-soundtrack` to `activity-soundtrack`.
 
 ## Configuration
 
@@ -148,7 +164,7 @@ and another when it works again. Set `url` under `[alerts]` to one of:
   Anyone who knows the name can read it. For a protected topic, set `token` too.
 - **Discord:** a webhook address, from the channel's settings under Integrations.
 
-Then try it: `docker exec strava-soundtrack strava-soundtrack test-alert`
+Then try it: `docker exec activity-soundtrack activity-soundtrack test-alert`
 
 If the program itself has stopped, it can't tell you.
 
@@ -156,7 +172,7 @@ If the program itself has stopped, it can't tell you.
 
 Give the first and last day. Look at the plan first:
 
-    docker exec strava-soundtrack strava-soundtrack backfill 2026-10-01 2026-10-31 --dry-run
+    docker exec activity-soundtrack activity-soundtrack backfill 2026-10-01 2026-10-31 --dry-run
 
 Drop `--dry-run` to add the songs, on Garmin too if that is on. Activities that already
 list the songs, even from another program, are left alone. Add `--titles` to also replace
@@ -166,7 +182,7 @@ takes a while; if it's interrupted, run it again.
 To take the songs off again, use `undo` with the same days, and look at the plan first
 here too:
 
-    docker exec strava-soundtrack strava-soundtrack undo 2026-10-01 2026-10-31 --dry-run
+    docker exec activity-soundtrack activity-soundtrack undo 2026-10-01 2026-10-31 --dry-run
 
 It only removes lists in the current `header` and `line` format that you haven't edited,
 and keeps the rest of the text. Add `--titles` to also turn this program's titles back
@@ -210,7 +226,7 @@ changes something.
 1. Sign in. Your password is not saved, but the login it gives is, in the data
    folder. Treat that like a password.
 
-       docker exec -it strava-soundtrack strava-soundtrack garmin-auth
+       docker exec -it activity-soundtrack activity-soundtrack garmin-auth
 
 2. Set `enabled = true` under `[garmin]`, or `GARMIN_ENABLED=true`, then restart.
 3. `process --dry-run` now also shows which Garmin activity matches.
@@ -233,7 +249,7 @@ Post new activities, with the whole song list in replies:
    Garmin's data, as Strava doesn't allow passing its data on.
 2. See what the post for your latest activity would look like. This posts nothing:
 
-       docker exec strava-soundtrack strava-soundtrack bluesky
+       docker exec activity-soundtrack activity-soundtrack bluesky
 
 3. In Bluesky's settings, under "Privacy and security", make an app password. Set `handle`
    and `app_password` under `[bluesky]`, then restart.
@@ -277,49 +293,49 @@ without the list, set `full_list = false`. To help others find this program, set
 
 Needs Debian 12 or newer, or Debian 13 for Garmin. As root:
 
-    git clone https://github.com/DanGarion/strava-soundtrack.git
-    cd strava-soundtrack
+    git clone https://github.com/DanGarion/activity-soundtrack.git
+    cd activity-soundtrack
 
 1. `./install.sh`. For Garmin, run `apt install python3-venv` first, then
    `./install.sh --garmin`.
-2. Fill in `/etc/strava-soundtrack/config.toml`.
-3. `strava-soundtrack auth`, and for Garmin `strava-soundtrack garmin-auth`
-4. `strava-soundtrack process --dry-run`
-5. `systemctl enable --now strava-soundtrack`
+2. Fill in `/etc/activity-soundtrack/config.toml`.
+3. `activity-soundtrack auth`, and for Garmin `activity-soundtrack garmin-auth`
+4. `activity-soundtrack process --dry-run`
+5. `systemctl enable --now activity-soundtrack`
 
-Logs: `journalctl -u strava-soundtrack -f`. After changing the config:
-`systemctl restart strava-soundtrack`. To update: `git pull`, then `./install.sh`.
+Logs: `journalctl -u activity-soundtrack -f`. After changing the config:
+`systemctl restart activity-soundtrack`. To update: `git pull`, then `./install.sh`.
 
 ### Move to Docker
 
 This keeps your config and logins, in place of steps 1, 2 and 4 of the Docker
 install:
 
-    systemctl disable --now strava-soundtrack
-    mkdir /opt/strava-soundtrack-docker && cd /opt/strava-soundtrack-docker
-    cp -r /etc/strava-soundtrack config
-    cp -r /var/lib/strava-soundtrack data
+    systemctl disable --now activity-soundtrack
+    mkdir /opt/activity-soundtrack-docker && cd /opt/activity-soundtrack-docker
+    cp -r /etc/activity-soundtrack config
+    cp -r /var/lib/activity-soundtrack data
     chown -R 1000:1000 .
 
 ### Uninstall
 
 This deletes the config and logins too:
 
-    systemctl disable --now strava-soundtrack
-    rm -rf /etc/systemd/system/strava-soundtrack.service /usr/local/bin/strava-soundtrack \
-          /etc/strava-soundtrack /var/lib/strava-soundtrack /opt/strava-soundtrack
-    userdel strava-soundtrack
+    systemctl disable --now activity-soundtrack
+    rm -rf /etc/systemd/system/activity-soundtrack.service /usr/local/bin/activity-soundtrack \
+          /etc/activity-soundtrack /var/lib/activity-soundtrack /opt/activity-soundtrack
+    userdel activity-soundtrack
 
 ## Development
 
-The program is one file, `strava_soundtrack.py`, and needs only Python 3.11+, plus
+The program is one file, `activity_soundtrack.py`, and needs only Python 3.11+, plus
 `garminconnect` for Garmin.
 
 GitHub runs the tests and publishes an image when code reaches `main` (`edge`) and
 when a release tagged like `v1.2.3` is published (`1.2.3`, `1.2` and `latest`).
 
     python3 -m unittest -v
-    docker build -t ghcr.io/dangarion/strava-soundtrack .
+    docker build -t ghcr.io/dangarion/activity-soundtrack .
 
 ### Possible future updates
 
