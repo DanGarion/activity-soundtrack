@@ -119,6 +119,14 @@ class Fake(BaseHTTPRequestHandler):
                              "value": plays[k]} for k in keys],
                 **({"cursor": keys[-1]} if keys else {})})
 
+        if url.path == "/ws/2/recording":
+            srv.band_queries.append(query["query"])
+            if len(srv.band_queries) <= srv.band_busy:
+                return self.reply({"error": "busy"}, 503)
+            return self.reply({"recordings": srv.recordings})
+        if url.path.startswith("/ws/2/artist/"):
+            assert query["inc"] == "url-rels"
+            return self.reply({"relations": srv.band_urls})
         if url.path.startswith("/osm"):
             srv.map_queries.append(form["data"])
             if url.path != srv.osm_works:
@@ -191,6 +199,8 @@ class EndToEnd(unittest.TestCase):
         self.srv.alerts, self.srv.alerts_work = [], True
         self.srv.posts, self.srv.most_posts = {}, 99
         self.srv.blog, self.srv.blog_logins, self.srv.blog_works = [], set(), True
+        self.srv.band_busy = 0
+        self.srv.band_queries, self.srv.recordings, self.srv.band_urls = [], [], []
         self.srv.map_queries, self.srv.parks, self.srv.osm_works = [], [], "/osm1"
         self.srv.terms = {"categories": [{"id": 1, "name": "Running shoes"}, {"id": 2, "name": "running"},
                                          {"id": 3, "name": "Rock &amp; Roll"}],
@@ -204,6 +214,10 @@ class EndToEnd(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         base = f"http://127.0.0.1:{self.srv.server_port}"
+        for name, value in (("MUSICBRAINZ", base), ("BAND_WAIT", 0)):
+            patch = mock.patch.object(app, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.config_path = self.dir / "config.toml"
         self.config_path.write_text(
             f'[strava]\nclient_id = 123\nclient_secret = "s"\napi_base = "{base}/api"\n'
@@ -890,6 +904,58 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("not changed", self.cli("wordpress", "1", "--post")[1])
         self.assertEqual((self.srv.blog[0]["categories"], self.srv.blog[0]["tags"]), ([2], [9, 51]))
         self.assertEqual(len(self.srv.blog), 1)
+
+    def test_band_page(self):
+        def recording(title, id, name="The Band"):
+            return {"title": title, "artist-credit": [{"name": name, "artist": {"id": id, "name": name}}]}
+
+        def page():
+            return app.band_page("The Band", ['One "x"', "It's Two"])
+
+        self.assertIsNone(page())
+        self.assertEqual(self.srv.band_queries, [
+            'artist:"The Band" AND (recording:"One \\"x\\"" OR recording:"It\'s Two")'])
+        self.srv.recordings = [recording("It’s two", "good"), recording("Other", "bad"),
+                               recording("It's Two", "cover", "A Cover Band")]
+        self.srv.band_urls = [
+            {"type": "official homepage", "ended": True, "url": {"resource": "https://old.example"}},
+            {"type": "youtube", "url": {"resource": "https://y.example"}}]
+        self.assertEqual(page(), "https://musicbrainz.org/artist/good")
+        self.srv.band_urls.append(
+            {"type": "official homepage", "ended": False, "url": {"resource": "https://b.example"}})
+        self.assertEqual(page(), "https://b.example")
+        self.srv.recordings.append(recording("It's Two", "namesake"))
+        self.assertIsNone(page())  # two bands with that name and song
+        self.srv.recordings.pop()
+        self.srv.band_queries.clear()
+        self.srv.band_busy = 3
+        self.assertEqual(page(), "https://b.example")
+        self.srv.band_busy = 99
+        self.assertRaises(app.ApiError, page)
+
+    def test_band_links_in_roundup(self):
+        self.srv.activities.clear()
+        self.use_wordpress("weekly", a=self.run_on(1, "2027-01-12"))
+        noon = int(datetime(2027, 1, 12, 12, tzinfo=timezone.utc).timestamp())
+        self.srv.listens = [listen(noon + 10, "One"), listen(noon + 300, "Two")]
+        self.srv.recordings = [
+            {"title": "One", "artist-credit": [{"artist": {"id": "a", "name": "Artist"}}]}]
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            out = self.cli("wordpress", "2027-01-12")[1]
+            self.assertIn("Most played: Artist <https://musicbrainz.org/artist/a> (2 songs)", out)
+            self.srv.band_queries.clear()
+            self.assertIn("Artist <https", self.cli("wordpress", "2027-01-12")[1])
+            self.assertEqual(self.srv.band_queries, [])  # remembered
+            self.srv.recordings = [{"artist-credit": [{}], "title": "One"}]  # not as expected
+            state = app.State(self.dir)
+            state.data["bands"]["Artist"][1] -= 91 * 86400
+            state.save()
+            with self.assertLogs("activity-soundtrack"):
+                self.assertIn("Most played: Artist (2 songs)", self.cli("wordpress", "2027-01-12")[1])
+            self.srv.band_queries.clear()
+            self.config["wordpress"]["band_links"] = False
+            self.assertIn("Most played: Artist (2 songs)", self.cli("wordpress", "2027-01-12")[1])
+            self.assertEqual(self.srv.band_queries, [])
 
     def test_wordpress_parks(self):
         lib = self.use_wordpress("each", a=self.garmin_activity(

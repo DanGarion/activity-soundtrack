@@ -137,6 +137,7 @@ DEFAULTS = {
         "tags": [],
         "compare": True,
         "place": "off",
+        "band_links": True,
         "health": False,
         "credit": True,
     },
@@ -1290,6 +1291,9 @@ OVERPASS = (
     "https://overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 )
+MUSICBRAINZ = "https://musicbrainz.org"
+KEEP_BANDS = 90 * 86400
+BAND_WAIT = 1.1  # seconds; MusicBrainz allows one request per second
 MAX_AREA = 0.4  # degrees; larger areas have too many parks
 PARK_DISTANCE = 400  # metres that must be in a park for it to be named
 PARK_MARGIN = 30  # metres; the path around a park is often just outside it
@@ -1683,6 +1687,70 @@ def song_items(config, match, songs, streams):
 # ("map credit",), or ("excerpt", text), which blogs show in lists of posts.
 
 
+def band_page(name, titles):
+    """The website of the band with these songs, or its page on MusicBrainz. None if unsure."""
+
+    def ask(path, **query):
+        for wait in (1, 3, 6, 12):  # it is often busy
+            time.sleep(wait * BAND_WAIT)
+            try:
+                return http_json("GET", f"{MUSICBRAINZ}/ws/2/{path}", query={**query, "fmt": "json"})
+            except ApiError as e:
+                error = e
+                if e.status not in (None, 429, 503):
+                    break
+        raise error
+
+    def same(text):
+        return re.sub(r"[^\w]+", "", text).casefold()
+
+    def quoted(text):
+        return '"' + re.sub(r'(["\\])', r"\\\1", text) + '"'
+
+    # Many bands share a name, so look for the one that recorded these songs.
+    songs = " OR ".join(f"recording:{quoted(title)}" for title in titles[:5])
+    query = f"artist:{quoted(name)} AND ({songs})"
+    found = ask("recording", query=query, limit=100).get("recordings") or []
+    ids = {
+        credit["artist"]["id"]
+        for recording in found
+        if same(recording.get("title") or "") in map(same, titles)
+        for credit in recording.get("artist-credit") or []
+        if same(credit["artist"]["name"]) == same(name)
+    }
+    if len(ids) != 1 or not same(name):
+        return None
+    [band] = ids
+    for relation in ask(f"artist/{band}", inc="url-rels").get("relations") or []:
+        page = (relation.get("url") or {}).get("resource") or ""
+        if relation.get("type") == "official homepage" and not relation.get("ended"):
+            if re.match(r"https?://", page):
+                return page
+    return f"https://musicbrainz.org/artist/{band}"
+
+
+def band_pages(config, known, names, played):
+    """{name: page or None} for some of the bands that were played.
+
+    `known` has the pages found before, as [page, when], so they aren't looked up every week.
+    """
+    pages = dict.fromkeys(names)
+    if config["wordpress"]["band_links"]:
+        for name in names:
+            page, found = known.get(name) or (None, 0)
+            if page and time.time() - found < KEEP_BANDS:
+                pages[name] = page
+                continue
+            titles = list(dict.fromkeys(s.title for s in played if s.artist == name))
+            try:
+                pages[name] = band_page(name, titles)
+                if pages[name]:
+                    known[name] = [pages[name], int(time.time())]
+            except (ApiError, KeyError, TypeError) as e:
+                log.warning("no link for %s: %s", name, e)
+    return pages
+
+
 def compose_article(config, garmin, match, songs):
     """(title, address, parts) of a post for one Garmin activity.
 
@@ -1712,7 +1780,7 @@ def compose_article(config, garmin, match, songs):
     return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
 
 
-def compose_week(config, garmin, monday, days, before):
+def compose_week(config, garmin, monday, days, before, known_bands):
     """(title, address, parts) of the roundup of a week.
 
     `days` has (Garmin activity, songs) in order, and `before` the activities of last week.
@@ -1781,8 +1849,11 @@ def compose_week(config, garmin, monday, days, before):
     counts = collections.Counter(song.artist for song in played)
     artists = [a for a, count in counts.most_common(3) if count > 1]
     if artists:
-        first, *others = (f"{a} ({counts[a]}{'' if n else ' songs'})" for n, a in enumerate(artists))
-        best.append(("Most played: ", ", ".join([first, *others])))
+        pages = band_pages(config, known_bands, artists, played)
+        bands = (
+            (a, pages[a], f" ({counts[a]}{'' if n else ' songs'})") for n, a in enumerate(artists)
+        )
+        best.append(("Most played: ", linked(bands)))
     visits = collections.Counter(p for m in groups[main.sport] for p in places[m["activityId"]][1])
     if visits:
         pages = {name: page for _, found in places.values() for name, page in found.items()}
@@ -2005,7 +2076,7 @@ def post_kind(config):
     return "a draft" if config["wordpress"]["status"] == "draft" else "a post"
 
 
-def week_for(config, strava, garmin, monday):
+def week_for(config, state, strava, garmin, monday):
     """The roundup of the week from this Monday, or None if there was nothing."""
     first, last = monday - timedelta(days=7), monday + timedelta(days=6)
     midnight = datetime(first.year, first.month, first.day, tzinfo=timezone.utc).timestamp()
@@ -2026,7 +2097,10 @@ def week_for(config, strava, garmin, monday):
     if not this_week:
         return None
     before = [m for m, _ in found.values() if local_day(m) < monday]
-    return compose_week(config, garmin, monday, this_week, before)
+    known_bands = state.data.setdefault("bands", {})
+    article = compose_week(config, garmin, monday, this_week, before, known_bands)
+    state.save()
+    return article
 
 
 def monday_of(day):
@@ -2047,7 +2121,7 @@ def weekly_roundup(config, state, strava, garmin, now):
             due -= timedelta(days=7)
         # After a long break, only the last week is still worth a post.
         if due >= date.fromisoformat(record["week"]):
-            article = week_for(config, strava, garmin, due)
+            article = week_for(config, state, strava, garmin, due)
             if article:
                 link, result = blog.add(state, *article)
                 if result == "added":
@@ -2753,7 +2827,7 @@ def cmd_wordpress(config, state_dir, args):
         strava, garmin, public = Strava(config, state), Garmin(state_dir), True
         if isinstance(what, date):
             monday = monday_of(what)
-            article = week_for(config, strava, garmin, monday)
+            article = week_for(config, state, strava, garmin, monday)
             if not article:
                 print(f"No activities in the week of {monday}, so there is nothing to post.")
                 return

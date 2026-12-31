@@ -103,6 +103,8 @@ units = "km"
 # Say where each activity was: "off", "town", or "park" for the names of parks, looked up
 # on OpenStreetMap. See the README about privacy.
 # place = "off"
+# Link the most played bands of a week to their websites, looked up on MusicBrainz.
+# band_links = true
 # Add your average heart rate and calories.
 # health = false
 # End with "Made with Activity Soundtrack", linked to its page on GitHub.

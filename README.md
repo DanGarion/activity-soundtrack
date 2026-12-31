@@ -326,6 +326,11 @@ time of day is left out too. Heart rate and calories are only added with `health
 Posts end with "Made with Activity Soundtrack" and a link to this page, so that others can find
 it. To leave that out, set `credit = false` under `[wordpress]`.
 
+In a roundup, the three most played bands link to their websites. They are looked up on
+[MusicBrainz](https://musicbrainz.org), which is sent their names and up to five songs of each.
+If it isn't clear which band it is, there is no link. To turn this off, set
+`band_links = false`.
+
 To say where you were, set `place` under `[wordpress]`:
 
 - `"town"` names the town, as Garmin has it.
