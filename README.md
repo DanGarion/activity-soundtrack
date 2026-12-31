@@ -314,6 +314,11 @@ To file the posts, name `categories` and `tags`, such as `categories = ["Running
 `tags = ["running", "music"]`. Missing tags are added. Add the categories in WordPress first,
 as an Author can't: a missing one is left out, with a warning in the log. Without categories, WordPress uses your blog's default one.
 
+To have the posts under your own name, you can set the display name of the app's user to
+yours. Or, to make them really yours once they are published, add
+[soundtrack-author.php](extras/soundtrack-author.php) to your blog, as explained in that file.
+The app can't change a post after that, not even with `--replace`.
+
 Activities that not everyone can see on Strava are left out, also from the totals. The
 time of day is left out too. Heart rate and calories are only added with `health = true`, and
 `compare = false` leaves out the week before.
