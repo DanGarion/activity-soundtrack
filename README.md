@@ -306,6 +306,10 @@ Posts are saved as drafts for you to read and publish. To publish them right awa
 `status = "publish"`. A post is written once and not changed afterwards, so you can edit or
 delete it. To add an older one, use `--post` with the command above.
 
+To file the posts, name `categories` and `tags`, such as `categories = ["Running"]` and
+`tags = ["running", "music"]`. Categories must exist in WordPress already, while missing tags
+are added. Without categories, WordPress uses your blog's default one.
+
 Activities that not everyone can see on Strava are left out, also from the totals. The
 time of day is left out too. Heart rate and calories are only added with `health = true`, and
 `compare = false` leaves out the week before.

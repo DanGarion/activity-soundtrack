@@ -95,6 +95,9 @@ units = "km"
 # posts = "weekly"
 # "draft" to read them first, or "publish".
 # status = "draft"
+# Categories must exist in WordPress already. Tags that don't are added.
+# categories = ["Running"]
+# tags = ["running", "music"]
 # Compare the totals with the week before.
 # compare = true
 # Say where each activity was: "off", "town", or "park" for the names of parks, looked up

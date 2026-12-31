@@ -133,6 +133,8 @@ DEFAULTS = {
         "app_password": "",
         "posts": "weekly",
         "status": "draft",
+        "categories": [],
+        "tags": [],
         "compare": True,
         "place": "off",
         "health": False,
@@ -1564,14 +1566,15 @@ def parks_near(route):
     )
     wanted = "".join(f'wr{kind}["name"]["access"!="private"]{area};' for kind in kinds)
     query = f"[out:json][timeout:20];({wanted});out geom;"
+    errors = []
     for server in OVERPASS:
         try:
             found = http_json("POST", server, form={"data": query})["elements"]
             break
         except (ApiError, KeyError, TypeError) as e:
-            error = e
+            errors.append(str(e))
     else:
-        raise ApiError(f"no answer from OpenStreetMap: {error}")
+        raise ApiError(f"no answer from OpenStreetMap: {'; '.join(errors)}")
     parks = {}
     for element in found:
         # A relation has its outline in pieces, possibly with holes, in any order.
@@ -1878,6 +1881,22 @@ class WordPress:
         except (KeyError, ValueError, OSError, zoneinfo.ZoneInfoNotFoundError):
             return timezone(timedelta(hours=float(site.get("gmt_offset") or 0)))
 
+    def _terms(self, kind):
+        """The ids of the categories or tags to use, which is how WordPress wants them."""
+        ids = []
+        for name in filter(None, (one_line(str(name)) for name in self.settings[kind])):
+            # WordPress keeps names as HTML, so "&" is only found as "&amp;".
+            query = {"search": html.escape(name, quote=False), "per_page": 100, "_fields": "id,name"}
+            for term in self._call("GET", f"/wp/v2/{kind}", query):
+                if html.unescape(term["name"]).casefold() == name.casefold():
+                    ids.append(term["id"])
+                    break
+            else:
+                if kind == "categories":  # authors may not add these
+                    raise ApiError(f"WordPress has no category '{name}'; add it there first")
+                ids.append(self._call("POST", f"/wp/v2/{kind}", data={"name": name})["id"])
+        return ids
+
     def add(self, title, slug, parts):
         """(its address, whether it's new). The slug makes sure that it's added only once."""
         query = {"slug": slug, "status": "any", "_fields": "id,link"}
@@ -1890,6 +1909,9 @@ class WordPress:
             "status": self.settings["status"],
             "content": as_blocks(parts),
         }
+        for kind in ("categories", "tags"):
+            if self.settings[kind]:
+                data[kind] = self._terms(kind)
         post = self._call("POST", "/wp/v2/posts", data=data)
         if not isinstance(post, dict) or "id" not in post:
             raise ApiError("WordPress didn't confirm the post; is 'url' its exact address?")
@@ -2678,6 +2700,9 @@ def cmd_wordpress(config, state_dir, args):
                 return
             article, public = article_for(config, garmin, activity, songs), is_public(activity)
         print(f"# {article[0]}\n\n{as_text(article[2])}\n")
+        for kind in ("categories", "tags"):
+            if config["wordpress"][kind]:
+                print(f"{kind.title()}: {', '.join(map(str, config['wordpress'][kind]))}")
         if not public:
             print("Not everyone can see this activity on Strava, so the service wouldn't post it.")
         if not args.post:

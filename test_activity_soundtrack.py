@@ -132,7 +132,15 @@ class Fake(BaseHTTPRequestHandler):
                 return self.reply({"code": "rest_invalid_param", "details": "rest_forbidden_status"}, 400)
             if query["rest_route"] == "/":
                 return self.reply({"timezone_string": srv.blog_zone, "gmt_offset": -7})
-            assert query["rest_route"] == "/wp/v2/posts"
+            kind = query["rest_route"].removeprefix("/wp/v2/")
+            if kind in ("categories", "tags"):
+                if self.command == "GET":
+                    return self.reply([t for t in srv.terms[kind]
+                                       if query["search"].lower() in t["name"].lower()])
+                assert kind == "tags"
+                srv.terms[kind].append({"id": 50 + len(srv.terms[kind]), **json.loads(raw)})
+                return self.reply(srv.terms[kind][-1], 201)
+            assert kind == "posts"
             if self.command == "GET":
                 assert query["status"] == "any"
                 return self.reply([p for p in srv.blog if p["slug"] == query["slug"]])
@@ -177,6 +185,9 @@ class EndToEnd(unittest.TestCase):
         self.srv.posts, self.srv.most_posts = {}, 99
         self.srv.blog, self.srv.blog_logins, self.srv.blog_works = [], set(), True
         self.srv.map_queries, self.srv.parks, self.srv.osm_works = [], [], "/osm1"
+        self.srv.terms = {"categories": [{"id": 1, "name": "Running shoes"}, {"id": 2, "name": "running"},
+                                         {"id": 3, "name": "Rock &amp; Roll"}],
+                          "tags": [{"id": 9, "name": "music"}]}
         self.srv.blog_zone = "America/Los_Angeles"
         self.add_activity(1)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -843,8 +854,17 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(self.cli("wordpress", "1", "--post")[0], 1)
             self.assertIn("didn't accept the username and app password", err.getvalue() + str(caught.output))
             self.srv.blog_works = True
+            self.config["wordpress"].update(categories=["Cycling"], tags=["Music", "New"])
+            with self.assertLogs() as caught, contextlib.redirect_stderr(err):
+                app.log.warning("so that there is something to catch")
+                self.assertEqual(self.cli("wordpress", "1", "--post")[0], 1)
+            self.assertIn("no category 'Cycling'", err.getvalue() + str(caught.output))
+            self.assertEqual(self.srv.blog, [])
+            self.config["wordpress"]["categories"] = ["Running", "Rock & Roll"]
+            self.assertIn("Categories: Running, Rock & Roll\nTags: Music, New\n", self.cli("wordpress", "1")[1])
             self.assertIn("Added as a draft", self.cli("wordpress", "1", "--post")[1])
             self.assertIn("Already there", self.cli("wordpress", "1", "--post")[1])
+        self.assertEqual((self.srv.blog[0]["categories"], self.srv.blog[0]["tags"]), ([2, 3], [9, 51]))
         self.assertEqual(len(self.srv.blog), 1)
 
     def test_wordpress_parks(self):
