@@ -802,6 +802,9 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("<strong>Longest run:</strong> 6.0 km on Sunday", text)
         self.assertIn("Tuesday: Running (5.0 km)", text)
         self.assertIn("<li>A &lt;b&gt; &#91;x] – Artist</li>", text)
+        self.assertEqual(post["excerpt"],
+                         "2 runs, 11.0 km in 1:00:00, with 2 songs. Most played: Artist.")
+        self.assertNotIn("Most played: Artist.", text)
         for private in ("Oslo", "151", "heart", "Thursday"):
             self.assertNotIn(private, text)
         self.assertEqual(self.srv.blog_logins, {"Basic bWU6cHc="})
@@ -839,6 +842,7 @@ class EndToEnd(unittest.TestCase):
         self.assertRegex(post["slug"], "^running-2027-01-15-[0-9a-f]{8}$")
         self.assertIn("<strong>Climbing:</strong> 80 m", post["content"])
         self.assertIn("<li>Two – Artist</li>", post["content"])
+        self.assertEqual(post["excerpt"], "5.0 km in 1:00:00 (12:00 /km), with 2 songs by Artist.")
 
     def test_wordpress_command(self):
         self.srv.activities.clear()

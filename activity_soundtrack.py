@@ -1667,8 +1667,8 @@ def song_items(config, match, songs, streams):
 
 
 # A post is a list of parts: ("heading", text), ("lines", [(bold, plain), ...]),
-# ("table", rows with the first as header or None), ("songs", [text, ...]) ("credit",)
-# or ("map credit",).
+# ("table", rows with the first as header or None), ("songs", [text, ...]) ("credit",),
+# ("map credit",), or ("excerpt", text), which blogs show in lists of posts.
 
 
 def compose_article(config, garmin, match, songs):
@@ -1685,7 +1685,16 @@ def compose_article(config, garmin, match, songs):
     if places:
         rows["Where"] = " and ".join(places)
     parts = [("lines", [(f"{what}: ", value) for what, value in rows.items()])] if rows else []
-    parts += [("heading", "The songs I listened to")]
+    pace = rows.get("Average pace") or rows.get("Average speed")
+    about = " in ".join(rows[what] for what in ("Distance", "Time") if what in rows)
+    about = [about + (f" ({pace})" if pace else "")] if about else []
+    artists = list(dict.fromkeys(song.artist for song in songs))
+    names = ", ".join(artists[:3]) + (" and more" if len(artists) > 3 else "")
+    about.append(f"{len(songs)} song{'s' if len(songs) > 1 else ''} by {names}")
+    excerpt = ", with ".join(about) + "."
+    if places:
+        excerpt += f" Where: {' and '.join(places)}."
+    parts = [("excerpt", excerpt), *parts, ("heading", "The songs I listened to")]
     parts += [("songs", song_items(config, match, songs, streams)[0])]
     parts += map_credit([(where, places)])
     return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
@@ -1766,6 +1775,14 @@ def compose_week(config, garmin, monday, days, before):
     if visits:
         names = (f"{p} ({n})" if len(visits) > 1 else p for p, n in visits.most_common())
         best.append(("Where: ", ", ".join(names)))
+    excerpt = lines[0][1] + (f", with {counted[1]}." if played else ".")
+    if any(songs):
+        excerpt += f" Fastest song: {song.title} – {song.artist}."
+    if artists:
+        excerpt += f" Most played: {', '.join(artists)}."
+    if visits:
+        excerpt += f" Where: {', '.join(p for p, _ in visits.most_common(3))}."
+    parts.insert(0, ("excerpt", excerpt))
     if best:
         parts += [("heading", "Highlights"), ("lines", best)]
 
@@ -1788,7 +1805,9 @@ def as_text(parts):
     """For the preview."""
     out = []
     for kind, *content in parts:
-        if kind == "heading":
+        if kind == "excerpt":
+            out.append(f"Excerpt: {content[0]}")
+        elif kind == "heading":
             out.append(f"## {content[0]}")
         elif kind == "lines":
             out.append("\n".join(bold + plain for bold, plain in content[0]))
@@ -1819,6 +1838,8 @@ def as_blocks(parts):
 
     out = []
     for kind, *content in parts:
+        if kind == "excerpt":
+            continue  # WordPress keeps it apart from the post
         if kind == "heading":
             out.append(block("heading", f'<h2 class="wp-block-heading">{safe(content[0])}</h2>'))
         elif kind == "lines":
@@ -1915,6 +1936,8 @@ class WordPress:
             if not (replace or (update and untouched)):
                 return post["link"], "kept"
         data = {"title": html.escape(title, quote=False), "content": as_blocks(parts)}
+        excerpt = [part[1] for part in parts if part[0] == "excerpt"]
+        data["excerpt"] = html.escape("".join(excerpt), quote=False).replace("[", "&#91;")
         if not found:
             data.update(slug=slug, status=self.settings["status"])
         for kind in ("categories", "tags"):
