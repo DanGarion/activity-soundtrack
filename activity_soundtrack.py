@@ -9,6 +9,7 @@ Needs Python 3.11+ (Debian 12 "bookworm" or newer), or 3.12+ for Garmin.
 
 import argparse
 import base64
+import collections
 import contextlib
 import fcntl
 import getpass
@@ -132,6 +133,7 @@ DEFAULTS = {
         "posts": "weekly",
         "status": "draft",
         "compare": True,
+        "place": False,
         "health": False,
         "credit": False,
     },
@@ -1519,6 +1521,11 @@ def local_day(match):
     return date.fromisoformat((match.get("startTimeLocal") or match["startTimeGMT"])[:10])
 
 
+def place_of(config, match):
+    """The town, if wanted. Never anything more exact, as many activities start at home."""
+    return one_line(match.get("locationName") or "") if config["wordpress"]["place"] else ""
+
+
 def sport_of(match):
     """'Run', or Garmin's own name for sports that are only timed."""
     return as_strava(match)["sport_type"] or garmin_sport(match) or "Other"
@@ -1545,12 +1552,14 @@ def song_items(config, garmin, match, songs):
 def compose_article(config, garmin, match, songs):
     """(title, address, parts) of a post for one Garmin activity.
 
-    Like the Bluesky posts, it has nothing from Strava, and not the place or time of day.
+    Like the Bluesky posts, it has nothing from Strava, and not the time of day.
     """
     title = public_title(config, match, garmin.description(match["activityId"]))
     digest = hashlib.sha256(str(match["activityId"]).encode()).hexdigest()[:8]
     slug = f"{garmin_sport(match).lower().replace(' ', '-')}-{local_day(match)}-{digest}"
     rows = Totals([match], sport_of(match)).rows(config)
+    if place_of(config, match):
+        rows["Where"] = place_of(config, match)
     parts = [("lines", [(f"{what}: ", value) for what, value in rows.items()])] if rows else []
     parts += [("heading", "The songs I listened to")]
     parts += [("songs", song_items(config, garmin, match, songs)[0])]
@@ -1566,14 +1575,19 @@ def compose_week(config, garmin, monday, days, before):
     start = f"{monday:%B} {monday.day}" + (f", {monday.year}" if monday.year != sunday.year else "")
     end = f"–{sunday.day}" if sunday.month == monday.month else f" – {sunday:%B} {sunday.day}"
     played = [song for _, songs in days for song in songs]
-    title = f"My week{' in songs' if played else ''}: {start}{end}, {sunday.year}"
-
     groups = {}
     for match, _ in days:
         groups.setdefault(sport_of(match), []).append(match)
     totals = [Totals(matches, sport) for sport, matches in groups.items()]
     # The sport with the most time, though not one without a distance if there's another.
     totals.sort(key=lambda t: (not t.metres, -t.seconds))
+    main = totals[0]
+    counted = [long_distance(main.metres, units) if main.metres else clock(main.seconds)]
+    if played:
+        counted.append(f"{len(played)} song{'s' if len(played) > 1 else ''}")
+    kind = GROUPS[main.sport][0].lower() if main.sport in GROUPS else "training"
+    title = f"My {kind} week: {' and '.join(counted)} ({start}{end}, {sunday.year})"
+
     lines = []
     for t in totals:
         name, one, several = GROUPS.get(t.sport, (t.sport, "session", "sessions"))
@@ -1582,7 +1596,6 @@ def compose_week(config, garmin, monday, days, before):
         lines.append((f"{name}: ", text + (f" in {clock(t.seconds)}" if t.seconds else "")))
     parts = [("lines", lines)]
 
-    main = totals[0]
     now, earlier = main.rows(config), {}
     if config["wordpress"]["compare"]:
         matches = [m for m in before if sport_of(m) == main.sport]
@@ -1615,20 +1628,23 @@ def compose_week(config, garmin, monday, days, before):
         speed, song = max(filter(None, songs), key=lambda s: s[0])
         pace = speed_text({"sport_type": main.sport}, speed, units)
         best.append(("Fastest song: ", f"{song.title} – {song.artist} ({pace})"))
-    counts = {}
-    for song in played:
-        counts[song.artist] = counts.get(song.artist, 0) + 1
-    artists = sorted((a for a in counts if counts[a] > 1), key=lambda a: -counts[a])[:3]
+    counts = collections.Counter(song.artist for song in played)
+    artists = [a for a, count in counts.most_common(3) if count > 1]
     if artists:
         first, *others = (f"{a} ({counts[a]}{'' if n else ' songs'})" for n, a in enumerate(artists))
         best.append(("Most played: ", ", ".join([first, *others])))
+    places = collections.Counter(filter(None, (place_of(config, m) for m in groups[main.sport])))
+    if places:
+        names = (f"{p} ({n})" if len(places) > 1 else p for p, n in places.most_common())
+        best.append(("Where: ", ", ".join(names)))
     if best:
         parts += [("heading", "Highlights"), ("lines", best)]
 
     for match, songs in days:
         if songs:
             distance = match.get("distance") if sport_of(match) in GROUPS else 0
-            text = f"{local_day(match):%A}: {garmin_sport(match)}"
+            place = place_of(config, match)
+            text = f"{local_day(match):%A}: {garmin_sport(match)}" + (f" in {place}" if place else "")
             parts.append(("heading", text + (f" ({distance_text(distance, units)})" if distance else "")))
             rows = Totals([match], sport_of(match)).rows(config)
             pace = rows.get("Average pace") or rows.get("Average speed")

@@ -273,7 +273,7 @@ Write about your activities on your own WordPress blog: a roundup of each week, 
 for each activity. A roundup has your totals, a comparison with the week before, highlights
 such as your fastest song, and the songs of each activity:
 
-    My week in songs: October 5–11, 2026
+    My running week: 5.6 miles and 14 songs (October 5–11, 2026)
 
     Running: 2 runs, 5.6 miles in 1:11:01
     Walking: 1 walk, 1.2 miles in 31:40
@@ -306,8 +306,9 @@ Posts are saved as drafts for you to read and publish. To publish them right awa
 `status = "publish"`. A post is written once and not changed afterwards, so you can edit or
 delete it. To add an older one, use `--post` with the command above.
 
-Activities that not everyone can see on Strava are left out, also from the totals. So are the
-place and the time of day. Heart rate and calories are only added with `health = true`, and
+Activities that not everyone can see on Strava are left out, also from the totals. The
+time of day is left out too. With `place = true`, posts name the town of each activity, as
+Garmin has it, but never the route or where it started. Heart rate and calories are only added with `health = true`, and
 `compare = false` leaves out the week before.
 
 ## How it behaves

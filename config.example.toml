@@ -97,6 +97,8 @@ units = "km"
 # status = "draft"
 # Compare the totals with the week before.
 # compare = true
+# Add the town of each activity.
+# place = false
 # Add your average heart rate and calories.
 # health = false
 # End with a link to this program.

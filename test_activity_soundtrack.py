@@ -769,7 +769,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.blog_works = True
         self.poll(six + 360)
         [post] = self.srv.blog
-        self.assertEqual(post["title"], "My week in songs: January 11–17, 2027")
+        self.assertEqual(post["title"], "My running week: 11.0 km and 2 songs (January 11–17, 2027)")
         self.assertEqual((post["status"], post["slug"]), ("draft", "my-week-2027-01-11"))
         text = post["content"]
         self.assertIn("<strong>Running:</strong> 2 runs, 11.0 km in 1:00:00</p>", text)
@@ -790,14 +790,15 @@ class EndToEnd(unittest.TestCase):
     def test_wordpress_first_week_and_health(self):
         self.srv.activities.clear()
         self.use_wordpress("weekly", a=self.run_on(1, "2027-01-12"))
-        self.config["wordpress"].update(health=True, status="publish")
+        self.config["wordpress"].update(health=True, status="publish", place=True)
         self.srv.blog_zone = ""  # set as an offset from UTC
         self.poll(START)
         self.poll(int(datetime(2027, 1, 18, 13, 1, tzinfo=timezone.utc).timestamp()))
         [post] = self.srv.blog
-        self.assertEqual((post["title"], post["status"]), ("My week: January 11–17, 2027", "publish"))
+        self.assertEqual((post["title"], post["status"]), ("My running week: 5.0 km (January 11–17, 2027)", "publish"))
         self.assertIn("<td>Average heart rate</td><td>151 bpm</td></tr>", post["content"])
         self.assertNotIn("Last week", post["content"])
+        self.assertIn("<strong>Where:</strong> Oslo</p>", post["content"])
 
     def test_wordpress_each(self):
         self.use_wordpress("each", a=self.garmin_activity(
@@ -821,11 +822,14 @@ class EndToEnd(unittest.TestCase):
         noon = int(datetime(2027, 1, 12, 12, tzinfo=timezone.utc).timestamp())
         self.srv.listens = [listen(noon + 10, "One")]
         out = self.cli("wordpress", "2027-01-15")[1]
-        self.assertIn("# My week in songs: January 11–17, 2027", out)
+        self.assertIn("# My running week: 5.0 km and 1 song (January 11–17, 2027)", out)
         self.assertIn("nothing was sent", out)
         self.assertIn("1. One – Artist", self.cli("wordpress", "1")[1])
         self.assertIn("nothing to post", self.cli("wordpress", "2026-06-01")[1])
         with mock.patch.object(app, "load_config", return_value=self.config):
+            self.config["wordpress"]["place"] = True
+            self.assertIn("## Tuesday: Running in Oslo (5.0 km)", self.cli("wordpress", "2027-01-12")[1])
+            self.assertIn("Where: Oslo", self.cli("wordpress", "1")[1])
             self.srv.blog_works = False
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertLogs() as caught:
