@@ -842,6 +842,8 @@ class EndToEnd(unittest.TestCase):
         self.assertRegex(post["slug"], "^running-2027-01-15-[0-9a-f]{8}$")
         self.assertIn("<strong>Climbing:</strong> 80 m", post["content"])
         self.assertIn("<li>Two – Artist</li>", post["content"])
+        link = '<p>Made with <a href="https://github.com/DanGarion/activity-soundtrack">Activity Soundtrack</a></p>'
+        self.assertTrue(post["content"].endswith(link + "\n<!-- /wp:paragraph -->"))
         self.assertEqual(post["excerpt"], "5.0 km in 1:00:00 (12:00 /km), with 2 songs by Artist.")
 
     def test_wordpress_command(self):
@@ -873,9 +875,11 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("left out 'Cycling' from the categories", str(caught.output))
             [post] = self.srv.blog
             self.assertEqual(post["categories"], [2, 3])
-            self.config["wordpress"].update(place="off", status="publish", categories=["Running"])
+            self.assertIn("Made with", post["content"])
+            self.config["wordpress"].update(credit=False, place="off", status="publish", categories=["Running"])
             self.assertIn("Updated: ", self.cli("wordpress", "1", "--post")[1])
             self.assertNotIn("Oslo", post["content"])
+            self.assertNotIn("Made with", post["content"])
             self.assertEqual(post["status"], "draft")  # publishing stays up to you
             post.update(content="mine", modified_gmt="later")
             self.assertIn("not changed", self.cli("wordpress", "1", "--post")[1])

@@ -105,8 +105,8 @@ units = "km"
 # place = "off"
 # Add your average heart rate and calories.
 # health = false
-# End with a link to this program.
-# credit = false
+# End with "Made with Activity Soundtrack", linked to its page on GitHub.
+# credit = true
 
 [alerts]
 # Get a message when a login expires, or when something else fails for hours.

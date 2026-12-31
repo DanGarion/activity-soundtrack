@@ -138,7 +138,7 @@ DEFAULTS = {
         "compare": True,
         "place": "off",
         "health": False,
-        "credit": False,
+        "credit": True,
     },
     "alerts": {
         "url": "",

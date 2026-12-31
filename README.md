@@ -318,6 +318,9 @@ Activities that not everyone can see on Strava are left out, also from the total
 time of day is left out too. Heart rate and calories are only added with `health = true`, and
 `compare = false` leaves out the week before.
 
+Posts end with "Made with Activity Soundtrack" and a link to this page, so that others can find
+it. To leave that out, set `credit = false` under `[wordpress]`.
+
 To say where you were, set `place` under `[wordpress]`:
 
 - `"town"` names the town, as Garmin has it.
