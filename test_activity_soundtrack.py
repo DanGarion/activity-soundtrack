@@ -119,6 +119,8 @@ class Fake(BaseHTTPRequestHandler):
                              "value": plays[k]} for k in keys],
                 **({"cursor": keys[-1]} if keys else {})})
 
+        if url.path.startswith(("/ws/2/", "/osm")):
+            assert "( https://github.com/DanGarion/activity-soundtrack )" in self.headers["User-Agent"]
         if url.path == "/ws/2/recording":
             srv.band_queries.append(query["query"])
             if len(srv.band_queries) <= srv.band_busy:

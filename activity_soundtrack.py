@@ -1298,6 +1298,8 @@ MAX_AREA = 0.4  # degrees; larger areas have too many parks
 PARK_DISTANCE = 400  # metres that must be in a park for it to be named
 PARK_MARGIN = 30  # metres; the path around a park is often just outside it
 CREDIT_LINK = "github.com/DanGarion/activity-soundtrack"
+# MusicBrainz and OpenStreetMap ask apps to say where their maker can be reached.
+CONTACT = {"User-Agent": f"{USER_AGENT} ( https://{CREDIT_LINK} )"}
 CREDIT = f"Made with Activity Soundtrack: {CREDIT_LINK}"
 VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
 
@@ -1573,7 +1575,7 @@ def parks_near(route):
     errors = []
     for server in OVERPASS:
         try:
-            found = http_json("POST", server, form={"data": query})["elements"]
+            found = http_json("POST", server, form={"data": query}, headers=CONTACT)["elements"]
             break
         except (ApiError, KeyError, TypeError) as e:
             errors.append(str(e))
@@ -1694,7 +1696,12 @@ def band_page(name, titles):
         for wait in (1, 3, 6, 12):  # it is often busy
             time.sleep(wait * BAND_WAIT)
             try:
-                return http_json("GET", f"{MUSICBRAINZ}/ws/2/{path}", query={**query, "fmt": "json"})
+                return http_json(
+                    "GET",
+                    f"{MUSICBRAINZ}/ws/2/{path}",
+                    query={**query, "fmt": "json"},
+                    headers=CONTACT,
+                )
             except ApiError as e:
                 error = e
                 if e.status not in (None, 429, 503):
