@@ -137,7 +137,8 @@ class Fake(BaseHTTPRequestHandler):
                 if self.command == "GET":
                     return self.reply([t for t in srv.terms[kind]
                                        if query["search"].lower() in t["name"].lower()])
-                assert kind == "tags"
+                if kind == "categories":
+                    return self.reply({"code": "rest_cannot_create"}, 403)
                 srv.terms[kind].append({"id": 50 + len(srv.terms[kind]), **json.loads(raw)})
                 return self.reply(srv.terms[kind][-1], 201)
             number = int(kind.removeprefix("posts").strip("/") or 0)
@@ -860,17 +861,15 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(self.cli("wordpress", "1", "--post")[0], 1)
             self.assertIn("didn't accept the username and app password", err.getvalue() + str(caught.output))
             self.srv.blog_works = True
-            self.config["wordpress"].update(categories=["Cycling"], tags=["Music", "New"])
-            with self.assertLogs() as caught, contextlib.redirect_stderr(err):
-                app.log.warning("so that there is something to catch")
-                self.assertEqual(self.cli("wordpress", "1", "--post")[0], 1)
-            self.assertIn("no category 'Cycling'", err.getvalue() + str(caught.output))
-            self.assertEqual(self.srv.blog, [])
-            self.config["wordpress"]["categories"] = ["Running", "Rock & Roll"]
-            self.assertIn("Categories: Running, Rock & Roll\nTags: Music, New\n", self.cli("wordpress", "1")[1])
-            self.assertIn("Added as a draft", self.cli("wordpress", "1", "--post")[1])
+            self.config["wordpress"]["tags"] = ["Music", "New"]
+            self.config["wordpress"]["categories"] = ["Running", "Cycling", "Rock & Roll"]
+            self.assertIn("Categories: Running, Cycling, Rock & Roll\nTags: Music, New\n", self.cli("wordpress", "1")[1])
+            with self.assertLogs("activity-soundtrack") as caught:
+                self.assertIn("Added as a draft", self.cli("wordpress", "1", "--post")[1])
+            self.assertIn("left out 'Cycling' from the categories", str(caught.output))
             [post] = self.srv.blog
-            self.config["wordpress"].update(place="off", status="publish")
+            self.assertEqual(post["categories"], [2, 3])
+            self.config["wordpress"].update(place="off", status="publish", categories=["Running"])
             self.assertIn("Updated: ", self.cli("wordpress", "1", "--post")[1])
             self.assertNotIn("Oslo", post["content"])
             self.assertEqual(post["status"], "draft")  # publishing stays up to you
@@ -881,7 +880,7 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("One – Artist", post["content"])
             post["status"] = "publish"
             self.assertIn("not changed", self.cli("wordpress", "1", "--post")[1])
-        self.assertEqual((self.srv.blog[0]["categories"], self.srv.blog[0]["tags"]), ([2, 3], [9, 51]))
+        self.assertEqual((self.srv.blog[0]["categories"], self.srv.blog[0]["tags"]), ([2], [9, 51]))
         self.assertEqual(len(self.srv.blog), 1)
 
     def test_wordpress_parks(self):

@@ -311,8 +311,8 @@ that updates it, for example after you changed a setting. A post that is publish
 you edited is only overwritten with `--replace`.
 
 To file the posts, name `categories` and `tags`, such as `categories = ["Running"]` and
-`tags = ["running", "music"]`. Categories must exist in WordPress already, while missing tags
-are added. Without categories, WordPress uses your blog's default one.
+`tags = ["running", "music"]`. Missing tags are added. Add the categories in WordPress first,
+as an Author can't: a missing one is left out, with a warning in the log. Without categories, WordPress uses your blog's default one.
 
 Activities that not everyone can see on Strava are left out, also from the totals. The
 time of day is left out too. Heart rate and calories are only added with `health = true`, and

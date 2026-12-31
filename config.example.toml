@@ -95,7 +95,7 @@ units = "km"
 # posts = "weekly"
 # "draft" to read them first, or "publish".
 # status = "draft"
-# Categories must exist in WordPress already. Tags that don't are added.
+# Missing tags are added. Missing categories are left out, unless the user may add them.
 # categories = ["Running"]
 # tags = ["running", "music"]
 # Compare the totals with the week before.

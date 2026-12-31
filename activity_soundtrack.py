@@ -1892,9 +1892,13 @@ class WordPress:
                     ids.append(term["id"])
                     break
             else:
-                if kind == "categories":  # authors may not add these
-                    raise ApiError(f"WordPress has no category '{name}'; add it there first")
-                ids.append(self._call("POST", f"/wp/v2/{kind}", data={"name": name})["id"])
+                try:
+                    ids.append(self._call("POST", f"/wp/v2/{kind}", data={"name": name})["id"])
+                except AuthError:  # authors may add tags, but not categories
+                    log.warning(
+                        "left out '%s' from the %s: WordPress doesn't have it, and this user may "
+                        "not add it. Add it in WordPress under Posts", name, kind
+                    )
         return ids
 
     def add(self, state, title, slug, parts, update=False, replace=False):
