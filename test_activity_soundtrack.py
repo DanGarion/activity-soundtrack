@@ -119,6 +119,11 @@ class Fake(BaseHTTPRequestHandler):
                              "value": plays[k]} for k in keys],
                 **({"cursor": keys[-1]} if keys else {})})
 
+        if url.path.startswith("/osm"):
+            srv.map_queries.append(form["data"])
+            if url.path != srv.osm_works:
+                return self.reply({}, 504)
+            return self.reply({"elements": srv.parks})
         if url.path == "/blog/":
             srv.blog_logins.add(self.headers["Authorization"])
             if not srv.blog_works:
@@ -171,6 +176,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.alerts, self.srv.alerts_work = [], True
         self.srv.posts, self.srv.most_posts = {}, 99
         self.srv.blog, self.srv.blog_logins, self.srv.blog_works = [], set(), True
+        self.srv.map_queries, self.srv.parks, self.srv.osm_works = [], [], "/osm1"
         self.srv.blog_zone = "America/Los_Angeles"
         self.add_activity(1)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -790,7 +796,7 @@ class EndToEnd(unittest.TestCase):
     def test_wordpress_first_week_and_health(self):
         self.srv.activities.clear()
         self.use_wordpress("weekly", a=self.run_on(1, "2027-01-12"))
-        self.config["wordpress"].update(health=True, status="publish", place=True)
+        self.config["wordpress"].update(health=True, status="publish", place="town")
         self.srv.blog_zone = ""  # set as an offset from UTC
         self.poll(START)
         self.poll(int(datetime(2027, 1, 18, 13, 1, tzinfo=timezone.utc).timestamp()))
@@ -827,7 +833,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("1. One – Artist", self.cli("wordpress", "1")[1])
         self.assertIn("nothing to post", self.cli("wordpress", "2026-06-01")[1])
         with mock.patch.object(app, "load_config", return_value=self.config):
-            self.config["wordpress"]["place"] = True
+            self.config["wordpress"]["place"] = "town"
             self.assertIn("## Tuesday: Running in Oslo (5.0 km)", self.cli("wordpress", "2027-01-12")[1])
             self.assertIn("Where: Oslo", self.cli("wordpress", "1")[1])
             self.srv.blog_works = False
@@ -840,6 +846,59 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("Added as a draft", self.cli("wordpress", "1", "--post")[1])
             self.assertIn("Already there", self.cli("wordpress", "1", "--post")[1])
         self.assertEqual(len(self.srv.blog), 1)
+
+    def test_wordpress_parks(self):
+        lib = self.use_wordpress("each", a=self.garmin_activity(
+            7, START, locationName="Oslo", distance=2000, duration=1000.0,
+            activityType={"typeKey": "running"}))
+        self.srv.listens = [listen(START + 10, "One")]
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        patch = mock.patch.object(app, "OVERPASS", (base + "/osm1", base + "/osm2"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def corners(south, west, north, east):
+            return [{"lat": a, "lon": b} for a, b in (
+                (south, west), (north, west), (north, east), (south, east), (south, west))]
+
+        # Two kilometres straight north; a degree is about 111 km.
+        keys = ("directTimestamp", "sumDistance", "directLatitude", "directLongitude")
+        lib.details = {7: {
+            "metricDescriptors": [{"key": k, "metricsIndex": i} for i, k in enumerate(keys)],
+            "activityDetailMetrics": [
+                {"metrics": [(START + i * 10) * 1000, i * 20, 40.0123 + i * 20 / 111_320, -100.0123]}
+                for i in range(101)] + [{"metrics": [(START + 1010) * 1000, 2000, None, None]}]}}
+        ring = corners(40.0200, -100.02, 40.0300, -100.00)
+        self.srv.parks = [
+            # The first 500 metres run along its edge, 20 metres outside.
+            {"tags": {"name": "Edge Park"}, "geometry": corners(40.00, -100.0120651, 40.0168, -100.00)},
+            {"tags": {"name": "Short Park"}, "geometry": corners(40.0170, -100.02, 40.0190, -100.00)},
+            {"tags": {"name": "Big <Park>"}, "members": [
+                {"geometry": ring[2:]}, {"geometry": ring[:3]},
+                {"geometry": corners(40.0290, -100.02, 40.0299, -100.00)}]},
+            {"tags": {"name": "Far Park"}, "geometry": corners(40.012, -100.05, 40.03, -100.02)}]
+        self.config["wordpress"]["place"] = "park"
+
+        def preview():
+            with mock.patch.object(app, "load_config", return_value=self.config):
+                return self.cli("wordpress", "1")[1]
+
+        out = preview()
+        self.assertIn("Where: Big <Park> and Edge Park\n", out)
+        self.assertIn("© OpenStreetMap", out)
+        [query] = self.srv.map_queries
+        self.assertIn("(40.00,-100.02,40.04,-100.00)", query)
+        self.assertNotIn("0123", query)  # only the rough area, not the route
+        self.srv.osm_works = "/osm2"
+        self.assertIn("Where: Big", preview())
+        self.srv.osm_works = None
+        with self.assertLogs("activity-soundtrack") as caught:
+            out = preview()
+        self.assertIn("Where: Oslo", out)
+        self.assertNotIn("OpenStreetMap", out)
+        self.assertIn("using the town", str(caught.output))
+        self.srv.osm_works, self.srv.parks = "/osm1", []
+        self.assertIn("Where: Oslo", preview())
 
     def test_undo_is_not_undone_by_the_service(self):
         lib = self.use_garmin(a=self.garmin_activity(7, START))
@@ -1311,6 +1370,7 @@ class Config(unittest.TestCase):
         for error, change in (
             ("needs", {"WORDPRESS_USERNAME": ""}), ("https", {"WORDPRESS_URL": "http://b.example"}),
             ("weekly or each", {"WORDPRESS_POSTS": "daily"}), ("draft", {"WORDPRESS_STATUS": "x"}),
+            ("off, town or park", {"WORDPRESS_PLACE": "home"}),
             ("Garmin's data", {"GARMIN_ENABLED": ""}),
         ):
             with self.assertRaisesRegex(app.ConfigError, error):

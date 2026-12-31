@@ -307,9 +307,18 @@ Posts are saved as drafts for you to read and publish. To publish them right awa
 delete it. To add an older one, use `--post` with the command above.
 
 Activities that not everyone can see on Strava are left out, also from the totals. The
-time of day is left out too. With `place = true`, posts name the town of each activity, as
-Garmin has it, but never the route or where it started. Heart rate and calories are only added with `health = true`, and
+time of day is left out too. Heart rate and calories are only added with `health = true`, and
 `compare = false` leaves out the week before.
+
+To say where you were, set `place` under `[wordpress]`:
+
+- `"town"` names the town, as Garmin has it.
+- `"park"` names up to two parks in which you covered at least 400 metres, or the town if
+  there are none. Parks are looked up on [OpenStreetMap](https://www.openstreetmap.org)'s
+  public servers. They are sent only a rough area, to about a mile, and never your route.
+
+Your route and where it started are never posted. But if you often run in a small park next
+to your home, its name may say more than you want.
 
 ## How it behaves
 

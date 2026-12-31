@@ -18,6 +18,7 @@ import html
 import itertools
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -133,7 +134,7 @@ DEFAULTS = {
         "posts": "weekly",
         "status": "draft",
         "compare": True,
-        "place": False,
+        "place": "off",
         "health": False,
         "credit": False,
     },
@@ -268,6 +269,8 @@ def load_config(path):
         raise ConfigError(f"{setting('wordpress', 'posts')} must be weekly or each")
     if blog["status"] not in ("draft", "publish"):
         raise ConfigError(f"{setting('wordpress', 'status')} must be draft or publish")
+    if blog["place"] not in ("off", "town", "park"):
+        raise ConfigError(f"{setting('wordpress', 'place')} must be off, town or park")
     if blog["url"] and not config["garmin"]["enabled"]:
         raise ConfigError(
             f"WordPress posts are made from Garmin's data, so also set {setting('garmin', 'enabled')}"
@@ -553,11 +556,12 @@ class Garmin:
             columns = [at.get(k) for k in ("directTimestamp", "sumDistance")]
             if None in columns:
                 return {}
+            columns += [at.get(k) for k in ("directLatitude", "directLongitude")]
             rows = [
-                [sample["metrics"][i] for i in columns]
+                [None if i is None else sample["metrics"][i] for i in columns]
                 for sample in details.get("activityDetailMetrics") or []
             ]
-            rows = [r for r in rows if None not in r]
+            rows = [r for r in rows if None not in r[:2]]
             if not rows or not rows[-1][1]:
                 return {}
             # Its units aren't documented, so go by the activity's own distance in metres.
@@ -565,6 +569,12 @@ class Garmin:
             return {
                 "time": {"data": [r[0] / 1000 for r in rows]},
                 "distance": {"data": [r[1] * scale for r in rows]},
+                # Not in Strava's form: (latitude, longitude, metres since the last one).
+                "route": [
+                    (r[2], r[3], (r[1] - last[1]) * scale)
+                    for last, r in zip(rows, rows[1:])
+                    if None not in r[2:] and (r[2] or r[3])
+                ],
             }
 
         return self._call(read)
@@ -1273,6 +1283,14 @@ def new_title(config, strava, activity, songs, state, fastest=None):
 POST_LENGTH = 300
 POST_DELAY = 3600
 ROUNDUP_TIME = clock_time(6)
+# Public servers for looking things up in OpenStreetMap; the second is for when the first is busy.
+OVERPASS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+)
+MAX_AREA = 0.4  # degrees; larger areas have too many parks
+PARK_DISTANCE = 400  # metres that must be in a park for it to be named
+PARK_MARGIN = 30  # metres; the path around a park is often just outside it
 CREDIT_LINK = "github.com/DanGarion/activity-soundtrack"
 CREDIT = f"Made with Activity Soundtrack: {CREDIT_LINK}"
 VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
@@ -1521,9 +1539,108 @@ def local_day(match):
     return date.fromisoformat((match.get("startTimeLocal") or match["startTimeGMT"])[:10])
 
 
-def place_of(config, match):
-    """The town, if wanted. Never anything more exact, as many activities start at home."""
-    return one_line(match.get("locationName") or "") if config["wordpress"]["place"] else ""
+def measurements(config, garmin, match):
+    needed = config["format"]["pace"] or config["wordpress"]["place"] == "park"
+    return garmin.streams(match) if needed and match.get("distance") else {}
+
+
+def parks_near(route):
+    """{name: its outline as pairs of points} from OpenStreetMap, for a rough area.
+
+    Only a box around the route is sent, in steps of about a mile, and not the route.
+    """
+    step = 0.02
+    box = []
+    for values in zip(*(point[:2] for point in route)):
+        box.append((math.floor(min(values) / step) * step, math.ceil(max(values) / step) * step))
+    (south, north), (west, east) = box
+    if north - south > MAX_AREA or east - west > MAX_AREA:
+        return {}
+    area = f"({south:.2f},{west:.2f},{north:.2f},{east:.2f})"
+    kinds = (
+        '["leisure"~"^(park|nature_reserve|track|stadium|recreation_ground)$"]',
+        '["landuse"="recreation_ground"]',
+        '["natural"="beach"]',
+    )
+    wanted = "".join(f'wr{kind}["name"]["access"!="private"]{area};' for kind in kinds)
+    query = f"[out:json][timeout:20];({wanted});out geom;"
+    for server in OVERPASS:
+        try:
+            found = http_json("POST", server, form={"data": query})["elements"]
+            break
+        except (ApiError, KeyError, TypeError) as e:
+            error = e
+    else:
+        raise ApiError(f"no answer from OpenStreetMap: {error}")
+    parks = {}
+    for element in found:
+        # A relation has its outline in pieces, possibly with holes, in any order.
+        pieces = [element, *(element.get("members") or [])]
+        for points in (piece.get("geometry") or [] for piece in pieces):
+            points = [(p["lat"], p["lon"]) for p in points if p]
+            parks.setdefault(element["tags"]["name"], []).extend(zip(points, points[1:]))
+    return parks
+
+
+def is_inside(point, outline, margin):
+    """Whether a point is in an area or at most `margin` metres outside it."""
+    y_scale = 111_320
+    x_scale = y_scale * math.cos(math.radians(point[0]))
+    inside = False
+    for a, b in outline:
+        ay, ax = (a[0] - point[0]) * y_scale, (a[1] - point[1]) * x_scale
+        by, bx = (b[0] - point[0]) * y_scale, (b[1] - point[1]) * x_scale
+        dy, dx = by - ay, bx - ax
+        along = -(ay * dy + ax * dx) / ((dy * dy + dx * dx) or 1)
+        along = min(1, max(0, along))
+        if math.hypot(ay + along * dy, ax + along * dx) <= margin:
+            return True
+        if (ay > 0) != (by > 0) and ax - ay * dx / dy > 0:
+            inside = not inside
+    return inside
+
+
+def parks_on(route):
+    """The names of up to two parks with a good part of the route, the longest part first."""
+    lengths = {}
+    for name, outline in parks_near(route).items():
+        corners = [corner for edge in outline for corner in edge]
+        if not corners:
+            continue
+        # Skip what is clearly outside, as there can be many parks. 0.001 degrees is over 30 metres.
+        (south, north), (west, east) = ((min(v) - 0.001, max(v) + 0.001) for v in zip(*corners))
+        lengths[name] = sum(
+            metres
+            for lat, lon, metres in route
+            if south < lat < north
+            and west < lon < east
+            and is_inside((lat, lon), outline, PARK_MARGIN)
+        )
+    names = sorted((n for n in lengths if lengths[n] >= PARK_DISTANCE), key=lambda n: -lengths[n])
+    return names[:2]
+
+
+def places_of(config, match, streams):
+    """(how to say where it was, such as 'at Bush Park', names of the places), if wanted.
+
+    Never anything more exact than a park or the town, as many activities start at home.
+    """
+    setting = config["wordpress"]["place"]
+    if setting == "park" and streams.get("route"):
+        try:
+            parks = [one_line(name) for name in parks_on(streams["route"])]
+        except ApiError as e:
+            log.warning("using the town instead of a park: %s", e)
+            parks = []
+        if parks:
+            return f"at {' and '.join(parks)}", parks
+    town = one_line(match.get("locationName") or "")
+    return (f"in {town}", [town]) if town and setting != "off" else ("", [])
+
+
+def map_credit(places):
+    """OpenStreetMap asks to be named where its data is used."""
+    return [("map credit",)] * any(where.startswith("at ") for where, _ in places)
 
 
 def sport_of(match):
@@ -1531,9 +1648,10 @@ def sport_of(match):
     return as_strava(match)["sport_type"] or garmin_sport(match) or "Other"
 
 
-def song_items(config, garmin, match, songs):
+def song_items(config, match, songs, streams):
     """(the songs as text, (speed, song) of the fastest or None)"""
-    streams = garmin.streams(match) if config["format"]["pace"] and match.get("distance") else {}
+    if not config["format"]["pace"]:
+        streams = {}
     paces, marks = rate_songs(as_strava(match), config["titles"]["units"], songs, streams, 0)
     items = [
         f"{song.title} – {song.artist}"
@@ -1546,7 +1664,8 @@ def song_items(config, garmin, match, songs):
 
 
 # A post is a list of parts: ("heading", text), ("lines", [(bold, plain), ...]),
-# ("table", rows with the first as header or None), ("songs", [text, ...]) or ("credit",).
+# ("table", rows with the first as header or None), ("songs", [text, ...]) ("credit",)
+# or ("map credit",).
 
 
 def compose_article(config, garmin, match, songs):
@@ -1558,11 +1677,14 @@ def compose_article(config, garmin, match, songs):
     digest = hashlib.sha256(str(match["activityId"]).encode()).hexdigest()[:8]
     slug = f"{garmin_sport(match).lower().replace(' ', '-')}-{local_day(match)}-{digest}"
     rows = Totals([match], sport_of(match)).rows(config)
-    if place_of(config, match):
-        rows["Where"] = place_of(config, match)
+    streams = measurements(config, garmin, match)
+    where, places = places_of(config, match, streams)
+    if places:
+        rows["Where"] = " and ".join(places)
     parts = [("lines", [(f"{what}: ", value) for what, value in rows.items()])] if rows else []
     parts += [("heading", "The songs I listened to")]
-    parts += [("songs", song_items(config, garmin, match, songs)[0])]
+    parts += [("songs", song_items(config, match, songs, streams)[0])]
+    parts += map_credit([(where, places)])
     return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
 
 
@@ -1609,7 +1731,11 @@ def compose_week(config, garmin, monday, days, before):
         name, _, several = GROUPS.get(main.sport, (main.sport, "", "sessions"))
         parts += [("heading", f"{name} this week"), ("table", table)]
 
-    listed = {match["activityId"]: song_items(config, garmin, match, songs) for match, songs in days}
+    listed, places = {}, {}
+    for match, songs in days:
+        streams = measurements(config, garmin, match)
+        listed[match["activityId"]] = song_items(config, match, songs, streams)
+        places[match["activityId"]] = places_of(config, match, streams)
     best = []
     matches = [m for m in groups[main.sport] if (m.get("distance") or 0) >= 1000]
     if main.sport in GROUPS and len(matches) > 1:
@@ -1633,9 +1759,9 @@ def compose_week(config, garmin, monday, days, before):
     if artists:
         first, *others = (f"{a} ({counts[a]}{'' if n else ' songs'})" for n, a in enumerate(artists))
         best.append(("Most played: ", ", ".join([first, *others])))
-    places = collections.Counter(filter(None, (place_of(config, m) for m in groups[main.sport])))
-    if places:
-        names = (f"{p} ({n})" if len(places) > 1 else p for p, n in places.most_common())
+    visits = collections.Counter(p for m in groups[main.sport] for p in places[m["activityId"]][1])
+    if visits:
+        names = (f"{p} ({n})" if len(visits) > 1 else p for p, n in visits.most_common())
         best.append(("Where: ", ", ".join(names)))
     if best:
         parts += [("heading", "Highlights"), ("lines", best)]
@@ -1643,14 +1769,15 @@ def compose_week(config, garmin, monday, days, before):
     for match, songs in days:
         if songs:
             distance = match.get("distance") if sport_of(match) in GROUPS else 0
-            place = place_of(config, match)
-            text = f"{local_day(match):%A}: {garmin_sport(match)}" + (f" in {place}" if place else "")
+            where = places[match["activityId"]][0]
+            text = f"{local_day(match):%A}: {garmin_sport(match)} {where}".strip()
             parts.append(("heading", text + (f" ({distance_text(distance, units)})" if distance else "")))
             rows = Totals([match], sport_of(match)).rows(config)
             pace = rows.get("Average pace") or rows.get("Average speed")
             if "Time" in rows:
                 parts.append(("lines", [("", rows["Time"] + (f" ({pace})" if pace else ""))]))
             parts.append(("songs", listed[match["activityId"]][0]))
+    parts += map_credit(places.values())
     return title, f"my-week-{monday}", parts + [("credit",)] * config["wordpress"]["credit"]
 
 
@@ -1668,6 +1795,8 @@ def as_text(parts):
             out.append("\n".join("".join(map(str.ljust, row, widths)).rstrip() for row in rows))
         elif kind == "songs":
             out.append("\n".join(f"{n}. {text}" for n, text in enumerate(content[0], 1)))
+        elif kind == "map credit":
+            out.append("Park names © OpenStreetMap contributors")
         else:
             out.append(CREDIT)
     return "\n\n".join(out)
@@ -1706,6 +1835,9 @@ def as_blocks(parts):
             items = "\n\n".join(block("list-item", f"<li>{safe(text)}</li>") for text in content[0])
             items = f'<ol class="wp-block-list">{items}</ol>'
             out.append(block("list", items, '{"ordered":true}'))
+        elif kind == "map credit":
+            link = '<a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
+            out.append(block("paragraph", f"<p>Park names © {link}</p>"))
         else:
             link = f'<a href="https://{CREDIT_LINK}">Activity Soundtrack</a>'
             out.append(block("paragraph", f"<p>Made with {link}</p>"))
