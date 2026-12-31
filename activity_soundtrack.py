@@ -1547,7 +1547,7 @@ def measurements(config, garmin, match):
 
 
 def parks_near(route):
-    """{name: its outline as pairs of points} from OpenStreetMap, for a rough area.
+    """{name: (its page, its outline as pairs of points)} from OpenStreetMap, for a rough area.
 
     Only a box around the route is sent, in steps of about a mile, and not the route.
     """
@@ -1579,9 +1579,11 @@ def parks_near(route):
     for element in found:
         # A relation has its outline in pieces, possibly with holes, in any order.
         pieces = [element, *(element.get("members") or [])]
+        page = f"https://www.openstreetmap.org/{element['type']}/{element['id']}"
+        _, outline = parks.setdefault(element["tags"]["name"], (page, []))
         for points in (piece.get("geometry") or [] for piece in pieces):
             points = [(p["lat"], p["lon"]) for p in points if p]
-            parks.setdefault(element["tags"]["name"], []).extend(zip(points, points[1:]))
+            outline.extend(zip(points, points[1:]))
     return parks
 
 
@@ -1604,9 +1606,9 @@ def is_inside(point, outline, margin):
 
 
 def parks_on(route):
-    """The names of up to two parks with a good part of the route, the longest part first."""
-    lengths = {}
-    for name, outline in parks_near(route).items():
+    """{name: page} of up to two parks with a good part of the route, the longest part first."""
+    parks, lengths = parks_near(route), {}
+    for name, (_, outline) in parks.items():
         corners = [corner for edge in outline for corner in edge]
         if not corners:
             continue
@@ -1620,25 +1622,34 @@ def parks_on(route):
             and is_inside((lat, lon), outline, PARK_MARGIN)
         )
     names = sorted((n for n in lengths if lengths[n] >= PARK_DISTANCE), key=lambda n: -lengths[n])
-    return names[:2]
+    return {name: parks[name][0] for name in names[:2]}
 
 
 def places_of(config, match, streams):
-    """(how to say where it was, such as 'at Bush Park', names of the places), if wanted.
+    """(how to say where it was, such as 'at Bush Park', {place: its page or None}), if wanted.
 
     Never anything more exact than a park or the town, as many activities start at home.
     """
     setting = config["wordpress"]["place"]
     if setting == "park" and streams.get("route"):
         try:
-            parks = [one_line(name) for name in parks_on(streams["route"])]
+            parks = {one_line(name): page for name, page in parks_on(streams["route"]).items()}
         except ApiError as e:
             log.warning("using the town instead of a park: %s", e)
-            parks = []
+            parks = {}
         if parks:
             return f"at {' and '.join(parks)}", parks
     town = one_line(match.get("locationName") or "")
-    return (f"in {town}", [town]) if town and setting != "off" else ("", [])
+    return (f"in {town}", {town: None}) if town and setting != "off" else ("", {})
+
+
+def linked(places):
+    """A list of (name, page, what to add after it) as text with links."""
+    out = []
+    for name, page, after in places:
+        out += [(", ", None)] if out else []
+        out += [(name, page), (after, None)]
+    return out
 
 
 def map_credit(places):
@@ -1666,7 +1677,8 @@ def song_items(config, match, songs, streams):
     return items, (max(speeds)[0], songs[max(speeds)[1]]) if speeds else None
 
 
-# A post is a list of parts: ("heading", text), ("lines", [(bold, plain), ...]),
+# A post is a list of parts: ("heading", text), ("lines", [(bold, plain), ...]) where plain can
+# also be a list of (text, link or None),
 # ("table", rows with the first as header or None), ("songs", [text, ...]) ("credit",),
 # ("map credit",), or ("excerpt", text), which blogs show in lists of posts.
 
@@ -1683,7 +1695,7 @@ def compose_article(config, garmin, match, songs):
     streams = measurements(config, garmin, match)
     where, places = places_of(config, match, streams)
     if places:
-        rows["Where"] = " and ".join(places)
+        rows["Where"] = linked((name, page, "") for name, page in places.items())
     parts = [("lines", [(f"{what}: ", value) for what, value in rows.items()])] if rows else []
     pace = rows.get("Average pace") or rows.get("Average speed")
     about = " in ".join(rows[what] for what in ("Distance", "Time") if what in rows)
@@ -1773,8 +1785,11 @@ def compose_week(config, garmin, monday, days, before):
         best.append(("Most played: ", ", ".join([first, *others])))
     visits = collections.Counter(p for m in groups[main.sport] for p in places[m["activityId"]][1])
     if visits:
-        names = (f"{p} ({n})" if len(visits) > 1 else p for p, n in visits.most_common())
-        best.append(("Where: ", ", ".join(names)))
+        pages = {name: page for _, found in places.values() for name, page in found.items()}
+        counted_places = (
+            (p, pages[p], f" ({n})" if len(visits) > 1 else "") for p, n in visits.most_common()
+        )
+        best.append(("Where: ", linked(counted_places)))
     excerpt = lines[0][1] + (f", with {counted[1]}." if played else ".")
     if any(songs):
         excerpt += f" Fastest song: {song.title} – {song.artist}."
@@ -1801,6 +1816,12 @@ def compose_week(config, garmin, monday, days, before):
     return title, f"my-week-{monday}", parts + [("credit",)] * config["wordpress"]["credit"]
 
 
+def plain_text(plain):
+    if isinstance(plain, str):
+        return plain
+    return "".join(text + (f" <{link}>" if link else "") for text, link in plain)
+
+
 def as_text(parts):
     """For the preview."""
     out = []
@@ -1810,7 +1831,7 @@ def as_text(parts):
         elif kind == "heading":
             out.append(f"## {content[0]}")
         elif kind == "lines":
-            out.append("\n".join(bold + plain for bold, plain in content[0]))
+            out.append("\n".join(bold + plain_text(plain) for bold, plain in content[0]))
         elif kind == "table":
             rows = [row for row in content[0] if row]
             widths = [max(len(row[i]) for row in rows) + 3 for i in range(len(rows[0]))]
@@ -1830,6 +1851,14 @@ def as_blocks(parts):
     def safe(text):  # square brackets could start a shortcode
         return html.escape(text, quote=False).replace("[", "&#91;")
 
+    def rich(plain):
+        if isinstance(plain, str):
+            return safe(plain)
+        return "".join(
+            f'<a href="{html.escape(link)}">{safe(text)}</a>' if link else safe(text)
+            for text, link in plain
+        )
+
     def block(name, content, settings=""):
         return f"<!-- wp:{name} {settings}{' ' if settings else ''}-->\n{content}\n<!-- /wp:{name} -->"
 
@@ -1844,7 +1873,7 @@ def as_blocks(parts):
             out.append(block("heading", f'<h2 class="wp-block-heading">{safe(content[0])}</h2>'))
         elif kind == "lines":
             lines = (
-                (f"<strong>{safe(bold.strip())}</strong> " if bold else "") + safe(plain)
+                (f"<strong>{safe(bold.strip())}</strong> " if bold else "") + rich(plain)
                 for bold, plain in content[0]
             )
             out.append(block("paragraph", f"<p>{'<br>'.join(lines)}</p>"))

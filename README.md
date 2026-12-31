@@ -330,8 +330,9 @@ To say where you were, set `place` under `[wordpress]`:
 
 - `"town"` names the town, as Garmin has it.
 - `"park"` names up to two parks in which you covered at least 400 metres, or the town if
-  there are none. Parks are looked up on [OpenStreetMap](https://www.openstreetmap.org)'s
-  public servers. They are sent only a rough area, to about a mile, and never your route.
+  there are none. Each park links to its page on
+  [OpenStreetMap](https://www.openstreetmap.org), whose public servers are used to look them
+  up. They are sent only a rough area, to about a mile, and never your route.
 
 Your route and where it started are never posted. But if you often run in a small park next
 to your home, its name may say more than you want.

@@ -915,12 +915,12 @@ class EndToEnd(unittest.TestCase):
         ring = corners(40.0200, -100.02, 40.0300, -100.00)
         self.srv.parks = [
             # The first 500 metres run along its edge, 20 metres outside.
-            {"tags": {"name": "Edge Park"}, "geometry": corners(40.00, -100.0120651, 40.0168, -100.00)},
-            {"tags": {"name": "Short Park"}, "geometry": corners(40.0170, -100.02, 40.0190, -100.00)},
-            {"tags": {"name": "Big <Park>"}, "members": [
+            {"type": "way", "id": 1, "tags": {"name": "Edge Park"}, "geometry": corners(40.00, -100.0120651, 40.0168, -100.00)},
+            {"type": "way", "id": 2, "tags": {"name": "Short Park"}, "geometry": corners(40.0170, -100.02, 40.0190, -100.00)},
+            {"type": "relation", "id": 3, "tags": {"name": "Big <Park>"}, "members": [
                 {"geometry": ring[2:]}, {"geometry": ring[:3]},
                 {"geometry": corners(40.0290, -100.02, 40.0299, -100.00)}]},
-            {"tags": {"name": "Far Park"}, "geometry": corners(40.012, -100.05, 40.03, -100.02)}]
+            {"type": "way", "id": 4, "tags": {"name": "Far Park"}, "geometry": corners(40.012, -100.05, 40.03, -100.02)}]
         self.config["wordpress"]["place"] = "park"
 
         def preview():
@@ -928,9 +928,15 @@ class EndToEnd(unittest.TestCase):
                 return self.cli("wordpress", "1")[1]
 
         out = preview()
-        self.assertIn("Where: Big <Park> and Edge Park\n", out)
+        self.assertIn("Where: Big <Park> <https://www.openstreetmap.org/relation/3>, "
+                      "Edge Park <https://www.openstreetmap.org/way/1>\n", out)
         self.assertIn("© OpenStreetMap", out)
+        self.assertIn("Where: Big <Park> and Edge Park.", out)  # the excerpt has no links
         [query] = self.srv.map_queries
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.cli("wordpress", "1", "--post")
+        self.assertIn('<a href="https://www.openstreetmap.org/relation/3">Big &lt;Park&gt;</a>, <a',
+                      self.srv.blog[0]["content"])
         self.assertIn("(40.00,-100.02,40.04,-100.00)", query)
         self.assertNotIn("0123", query)  # only the rough area, not the route
         self.srv.osm_works = "/osm2"
