@@ -170,13 +170,14 @@ DEFAULTS = {
     "threads": {
         "app_id": "",
         "app_secret": "",
-        "redirect_uri": "https://localhost/",
+        # Threads doesn't accept localhost. This doesn't exist, so the code stays in the browser.
+        "redirect_uri": "https://activity-soundtrack.meta/",
         "delay_minutes": 60,
         "full_list": True,
         "without_songs": False,
         "credit": False,
         "api_base": "https://graph.threads.com",
-        "oauth_url": "https://threads.com/oauth/authorize",
+        "oauth_url": "https://www.threads.com/oauth/authorize",
     },
     "wordpress": {
         "url": "",

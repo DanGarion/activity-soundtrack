@@ -968,7 +968,7 @@ class EndToEnd(unittest.TestCase):
         self.poll(START)
         return lib
 
-    def sign_in(self, answer="https://localhost/?code=c0de&state=nonce#_"):
+    def sign_in(self, answer="https://activity-soundtrack.meta/?code=c0de&state=nonce#_"):
         with mock.patch("builtins.input", return_value=answer), \
                 mock.patch.object(app.secrets, "token_urlsafe", return_value="nonce"):
             return self.cli("threads-auth")
@@ -1067,8 +1067,13 @@ class EndToEnd(unittest.TestCase):
 
     def test_threads_login(self):
         self.use_network("threads")
-        self.assertIn("Connected to Threads as @me", self.sign_in()[1])
-        for answer in ("https://localhost/?error=access_denied&state=nonce", "https://localhost/?code=c&state=x"):
+        out = self.sign_in()[1]
+        self.assertIn("Connected to Threads as @me", out)
+        [address] = re.findall(r"https://www\.threads\.com/oauth/authorize\?\S+", out)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(address).query))
+        self.assertEqual(query, {"client_id": "55", "redirect_uri": "https://activity-soundtrack.meta/",
+                                 "scope": app.Threads.SCOPES, "response_type": "code", "state": "nonce"})
+        for answer in ("https://activity-soundtrack.meta/?error=access_denied&state=nonce", "https://activity-soundtrack.meta/?code=c&state=x"):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(self.sign_in(answer)[0], 1)
 

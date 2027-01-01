@@ -360,8 +360,9 @@ Meta's review.
    the use case "Access the Threads API".
 2. In the settings of that use case, add the permissions `threads_content_publish` and
    `threads_manage_replies`. `threads_basic` is already there.
-3. Also there, enter `https://localhost/` as the redirect URL, and as the other two addresses if
-   it asks for them. Copy the Threads app ID and Threads app secret, which differ from the ID and
+3. Also there, enter `https://activity-soundtrack.meta/` as the redirect URL, and as the other two
+   addresses if it asks for them. That page doesn't exist, which is fine: you only need the
+   address that your browser ends up at. Copy the Threads app ID and Threads app secret, which differ from the ID and
    secret of the app itself.
 4. Under App roles, Roles, add your own Threads account as a Threads Tester. Then accept the
    invitation on the [Threads website](https://www.threads.com/settings/account), under "Website
