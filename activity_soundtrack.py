@@ -44,15 +44,8 @@ VERSION = os.environ.get("ACTIVITY_SOUNDTRACK_VERSION") or "dev"
 USER_AGENT = f"activity-soundtrack/{VERSION}"
 SERVICE_USER = "activity-soundtrack"
 
-
-def existing(folder):
-    """The folder, or the one from before this program was renamed if only that is there."""
-    old = folder.replace("activity-", "strava-")
-    return old if os.path.isdir(old) and not os.path.isdir(folder) else folder
-
-
-DEFAULT_CONFIG = existing("/etc/activity-soundtrack") + "/config.toml"
-DEFAULT_STATE_DIR = existing("/var/lib/activity-soundtrack")
+DEFAULT_CONFIG = "/etc/activity-soundtrack/config.toml"
+DEFAULT_STATE_DIR = "/var/lib/activity-soundtrack"
 REDIRECT_URI = "http://localhost/exchange_token"
 REQUIRED_SCOPES = {"activity:read_all", "activity:write"}
 

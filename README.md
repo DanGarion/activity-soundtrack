@@ -49,9 +49,6 @@ You need:
   [Debian without Docker](#install-on-debian-without-docker). Don't run two copies at once: they
   would interfere with each other's logins.
 
-Did you use this when it was called strava-soundtrack? See
-[how to update](#update-from-strava-soundtrack).
-
 ## Install with Docker
 
 The image is `ghcr.io/dangarion/activity-soundtrack`, for 64-bit Intel, AMD
@@ -559,19 +556,6 @@ This deletes the config and logins too:
     rm -rf /etc/systemd/system/activity-soundtrack.service /usr/local/bin/activity-soundtrack \
           /etc/activity-soundtrack /var/lib/activity-soundtrack /opt/activity-soundtrack
     userdel activity-soundtrack
-
-## Update from strava-soundtrack
-
-The program and its image have a new name since version 1.6. The old image gets no more
-updates. Your settings, logins and data stay as they are.
-
-- **Docker:** stop and remove the old container, for example with `docker rm -f
-  strava-soundtrack`. Then replace your stack's compose file with the new
-  [compose.yaml](compose.yaml), keep your variables, and deploy.
-- **Debian without Docker:** in your clone, `git pull` and `./install.sh`. It moves
-  everything to the new name.
-
-In your own scripts, change `strava-soundtrack` to `activity-soundtrack`.
 
 ## Development
 

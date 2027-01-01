@@ -2034,15 +2034,6 @@ class Config(unittest.TestCase):
             with self.assertRaisesRegex(app.ConfigError, error):
                 self.load(**{**login, **change})
 
-    def test_folders_from_before_the_rename(self):
-        with tempfile.TemporaryDirectory() as folder:
-            new, old = f"{folder}/activity-soundtrack", f"{folder}/strava-soundtrack"
-            self.assertEqual(app.existing(new), new)
-            os.mkdir(old)
-            self.assertEqual(app.existing(new), old)
-            os.mkdir(new)
-            self.assertEqual(app.existing(new), new)
-
     def test_bluesky_settings(self):
         garmin = {"GARMIN_ENABLED": "true"}
         self.load(**self.ENV, **garmin, BLUESKY_HANDLE="a.b", BLUESKY_APP_PASSWORD="p")
