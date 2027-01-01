@@ -207,6 +207,10 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
 - **If nothing stands out,** the title stays. Set `without_songs = true` to have one with the
   day instead, such as `Running: Friday Run (3.2 mi)`.
 
+With `holidays = "us"`, titles on the main American holidays end with an emoji, such as
+`Running: Way Away (3.2 mi) 🎃`. A title with the day has the holiday instead:
+`Running: Thanksgiving Run (3.2 mi) 🦃`. Weekly roundups on WordPress name the holiday too.
+
 To change how they look, set `style` under `[titles]`, such as `"🎵 {sport}: {song} ({distance})"`.
 It can use `{song}`, `{sport}` and `{distance}`, and applies to titles with a song. Set
 `prefer` and `avoid` to lists of your own words: songs with the first are chosen when

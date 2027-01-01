@@ -776,6 +776,10 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("## Thursday: Running (5.0 km)\n\n30:00 (6:00 /km)\n\nMade with", out)
             out = self.cli("wordpress", "2")[1]
             self.assertIn("Excerpt: 5.0 km in 30:00 (6:00 /km).\n", out)
+            self.config["titles"]["holidays"] = "us"
+            with mock.patch.dict(app.HOLIDAYS, {(1, 14): ("Test Day", "🎉")}):
+                self.assertIn("## Thursday, Test Day: Running (5.0 km)",
+                              self.cli("wordpress", "2027-01-12")[1])
             self.assertNotIn("song", out)
 
     def test_wordpress_each_without_songs(self):
@@ -1527,6 +1531,37 @@ class Titles(unittest.TestCase):
         ):
             self.assertIs(app.is_our_title(config, name, "Running", 5000, "1. One – A"), expected, name)
 
+    def test_holidays(self):
+        titles = {**app.DEFAULTS["titles"], "holidays": "us", "without_songs": True}
+        days = {}
+        for n in range(730):
+            day = app.date(2026, 1, 1) + app.timedelta(days=n)
+            if app.holiday(titles, day)[0]:
+                days[str(day)] = app.holiday(titles, day)[0]
+        self.assertEqual(len(days), 2 * len(app.HOLIDAYS))
+        for day, name in {
+            "2026-01-19": "MLK Day", "2026-02-16": "Presidents' Day", "2026-04-05": "Easter",
+            "2026-05-10": "Mother's Day", "2026-05-25": "Memorial Day", "2026-06-21": "Father's Day",
+            "2026-09-07": "Labor Day", "2026-11-26": "Thanksgiving", "2027-01-01": "New Year's Day",
+            "2027-03-28": "Easter", "2027-05-31": "Memorial Day", "2027-11-25": "Thanksgiving",
+        }.items():
+            self.assertEqual(days[day], name)
+        self.assertEqual(app.holiday(app.DEFAULTS["titles"], app.date(2026, 12, 25)), (None, None))
+
+        config = {"titles": titles, "format": app.DEFAULTS["format"]}
+        run = {"id": 1, "name": "Morning Run", "sport_type": "Run", "distance": 5600.0,
+               "start_date_local": "2026-11-26T08:00:00Z"}
+        garmin = {"activityId": 7, "activityName": "Oslo Running", "locationName": "Oslo", "distance": 5600,
+                  "activityType": {"typeKey": "running"}, "startTimeLocal": "2026-11-26 08:00:00"}
+        for songs, expected in (([], "Running: Thanksgiving Run (5.6 km) 🦃"),
+                                ([app.Song("A", "One Two")], "Running: One Two (5.6 km) 🦃")):
+            title, song = app.title_for(config, run, songs, ())
+            self.assertEqual(title, expected)
+            self.assertEqual(app.garmin_title(garmin, titles, song), expected)
+            self.assertTrue(app.is_our_title(config, title, "Running", 5600, ""))
+        place = {**run, "segment_efforts": [{"name": "River Trail", "distance": 900}]}
+        self.assertEqual(app.title_for(config, place, [], ())[0], "Running: River Trail (5.6 km) 🦃")
+
     def test_default_title_made_again(self):
         for hour, sport, expected in ((6, "Run", "Morning Run"), (12, "TrailRun", "Lunch Trail Run"),
                                       (18, "EBikeRide", "Evening E-Bike Ride"), (23, "Run", "Night Run")):
@@ -1550,6 +1585,7 @@ class Titles(unittest.TestCase):
             ("Fun Running", None, "running", False), (None, None, None, False),
         ):
             title = app.garmin_title({"activityName": name, "locationName": place, "distance": 5000,
+                                      "startTimeGMT": "2027-01-15 08:00:00",
                                       "activityType": {"typeKey": kind}}, app.DEFAULTS["titles"], "One")
             self.assertIs(title is not None, ok, name)
 

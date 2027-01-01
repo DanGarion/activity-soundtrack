@@ -43,6 +43,8 @@ units = "km"
 # Also give activities without songs a title, such as "Running: Friday Run (5.1 km)", if nothing
 # else about them stands out.
 # without_songs = false
+# "us" for a little extra on the main American holidays: "Running: Thanksgiving Run (5.1 km) 🦃".
+# holidays = "off"
 # Songs with these words are preferred, and names with these words are never used.
 # Words or phrases, in any case. Example: ["run", "good morning"]
 # prefer = []

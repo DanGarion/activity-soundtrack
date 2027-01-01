@@ -103,6 +103,7 @@ DEFAULTS = {
         "units": "km",
         "style": DEFAULT_STYLE,
         "without_songs": False,
+        "holidays": "off",
         "prefer": [],
         "avoid": [],
     },
@@ -259,6 +260,8 @@ def load_config(path):
         raise ConfigError("poll_minutes must be at least 1")
     if config["titles"]["units"] not in ("km", "mi"):
         raise ConfigError("units must be km or mi")
+    if config["titles"]["holidays"] not in ("off", "us"):
+        raise ConfigError(f"{setting('titles', 'holidays')} must be off or us")
     if config["alerts"]["url"] and not config["alerts"]["url"].startswith(("https://", "http://")):
         raise ConfigError(f"{setting('alerts', 'url')} should start with https://")
     if bool(config["bluesky"]["handle"]) != bool(config["bluesky"]["app_password"]):
@@ -906,6 +909,27 @@ GARMIN_SPORTS = {
 }
 DEFAULT_TITLE_TIMES = ("morning", "lunch", "afternoon", "evening", "night")
 # (name, shortest, longest) in metres: GPS usually measures a little long.
+# The main American holidays. Those that move are (month, which one, weekday); -1 is the last.
+HOLIDAYS = {
+    (1, 1): ("New Year's Day", "🎆"),
+    (2, 14): ("Valentine's Day", "❤️"),
+    (3, 17): ("St. Patrick's Day", "☘️"),
+    (6, 19): ("Juneteenth", "🎉"),
+    (7, 4): ("Fourth of July", "🎆"),
+    (10, 31): ("Halloween", "🎃"),
+    (11, 11): ("Veterans Day", "🇺🇸"),
+    (12, 24): ("Christmas Eve", "🎄"),
+    (12, 25): ("Christmas", "🎄"),
+    (12, 31): ("New Year's Eve", "🎆"),
+    (1, 3, 0): ("MLK Day", "🕊️"),
+    (2, 3, 0): ("Presidents' Day", "🇺🇸"),
+    (5, 2, 6): ("Mother's Day", "💐"),
+    (5, -1, 0): ("Memorial Day", "🇺🇸"),
+    (6, 3, 6): ("Father's Day", "👔"),
+    (9, 1, 0): ("Labor Day", "🇺🇸"),
+    (11, 4, 3): ("Thanksgiving", "🦃"),
+    "easter": ("Easter", "🐣"),
+}
 RACE_DISTANCES = (
     ("5K", 4950, 5250),
     ("10K", 9900, 10400),
@@ -1097,19 +1121,55 @@ def has_any(text, phrases):
     )
 
 
+def easter(year):
+    """Easter Sunday, by the usual (anonymous Gregorian) calculation."""
+    a, (b, c) = year % 19, divmod(year, 100)
+    h = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
+    i = (32 + 2 * (b % 4) + 2 * (c // 4) - h - c % 4) % 7
+    month, day = divmod(h + i - 7 * ((a + 11 * h + 22 * i) // 451) + 114, 31)
+    return date(year, month, day + 1)
+
+
+def holiday(titles, day):
+    """(name, emoji) of the holiday on this date, or (None, None)."""
+    if titles["holidays"] == "us":
+        last = (day + timedelta(days=7)).month != day.month
+        keys = [(day.month, day.day), (day.month, (day.day + 6) // 7, day.weekday())]
+        keys += [(day.month, -1, day.weekday())] if last else []
+        keys += ["easter"] if day == easter(day.year) else []
+        for key in keys:
+            if key in HOLIDAYS:
+                return HOLIDAYS[key]
+    return None, None
+
+
+def with_holiday(titles, title, day):
+    """The title with the emoji of the holiday after it, if it was one."""
+    emoji = holiday(titles, day)[1]
+    return f"{title} {emoji}" if emoji else title
+
+
+def without_holiday(title):
+    """The title without what with_holiday() adds."""
+    for _, emoji in HOLIDAYS.values():
+        title = title.removesuffix(f" {emoji}")
+    return title
+
+
 def song_title(titles, sport, song, metres):
     """A title in the style from the config."""
     distance = distance_text(metres, titles["units"])
     return one_line(titles["style"].format(sport=sport, song=song, distance=distance))
 
 
-def day_title(sport, day, kind, metres, units):
-    """A title for when there is no song: 'Running: Friday Run (5.1 km)'.
+def day_title(titles, sport, day, kind, metres):
+    """A title for when there is no song: 'Running: Friday Run (5.1 km)', or 'Christmas Run'.
 
     Not in the style from the config, as that can have a 🎵 in it.
     """
-    name = f"{day:%A} {kind or ''}".strip()
-    return DEFAULT_STYLE.format(sport=sport, song=name, distance=distance_text(metres, units))
+    name = f"{holiday(titles, day)[0] or f'{day:%A}'} {kind or ''}".strip()
+    distance = distance_text(metres, titles["units"])
+    return DEFAULT_STYLE.format(sport=sport, song=name, distance=distance)
 
 
 def place_name(activity, avoid=()):
@@ -1145,8 +1205,10 @@ def garmin_title(match, titles, song):
         return None
     if not song:
         kind = as_strava(match)["sport_type"]
-        return day_title(sport, local_day(match), kind, metres, titles["units"])
-    return song_title(titles, sport, song, metres)
+        title = day_title(titles, sport, local_day(match), kind, metres)
+    else:
+        title = song_title(titles, sport, song, metres)
+    return with_holiday(titles, title, local_day(match))
 
 
 def pick_song(songs, seed, used=(), fastest=None, prefer=(), avoid=()):
@@ -1250,22 +1312,25 @@ def title_for(config, details, songs, used, fastest=None):
     title, song = make_title(
         details, titles["units"], songs, used, fastest, titles["prefer"], titles["avoid"]
     )
+    day = datetime.fromisoformat(details["start_date_local"]).date()
     if song:
-        return song_title(titles, sport, song, details["distance"]), song
+        title = song_title(titles, sport, song, details["distance"])
+        return with_holiday(titles, title, day), song
     if not title and titles["without_songs"] and (details.get("distance") or 0) >= 100:
-        day = datetime.fromisoformat(details["start_date_local"])
-        kind = sport_words(details)[-1]
-        return day_title(sport, day, kind, details["distance"], titles["units"]), None
-    return title and f"{sport}: {title}", None
+        title = day_title(titles, sport, day, sport_words(details)[-1], details["distance"])
+    elif title:
+        title = f"{sport}: {title}"
+    return title and with_holiday(titles, title, day), None
 
 
 def is_our_title(config, name, sport, metres, description):
     """Whether this program made this title. `description` is where the songs are listed."""
+    name = without_holiday(one_line(name or ""))
     distances = [distance_text(metres or 0, units) for units in ("km", "mi")]
     distance = "|".join(map(re.escape, distances))
     for style in (DEFAULT_STYLE, config["titles"]["style"]):
         pattern = template_pattern(style, sport=re.escape(sport), song=".+", distance=distance)
-        match = re.fullmatch(pattern, one_line(name or ""))
+        match = re.fullmatch(pattern, name)
         # The sport with the exact distance is clear enough. Otherwise, it must be a listed song.
         if match and (
             {"sport", "distance"} <= match.groupdict().keys()
@@ -1275,7 +1340,7 @@ def is_our_title(config, name, sport, metres, description):
     # In an earlier style: the exact distance and a song from our list.
     lines = map(line_pattern(config).fullmatch, (description or "").splitlines())
     listed = [plain_name(m["title"], 45) or "" for m in lines if m and "title" in m.groupdict()]
-    return has_any(name or "", distances) and has_any(name or "", listed)
+    return has_any(name, distances) and has_any(name, listed)
 
 
 def default_title(activity):
@@ -1917,7 +1982,9 @@ def compose_week(config, garmin, monday, days, before, known_bands):
         if songs or config["wordpress"]["without_songs"]:
             distance = match.get("distance") if sport_of(match) in GROUPS else 0
             where = places[match["activityId"]][0]
-            text = f"{local_day(match):%A}: {garmin_sport(match)} {where}".strip()
+            special = holiday(config["titles"], local_day(match))[0]
+            text = f"{local_day(match):%A}{f', {special}' if special else ''}: "
+            text += f"{garmin_sport(match)} {where}".strip()
             parts.append(("heading", text + (f" ({distance_text(distance, units)})" if distance else "")))
             rows = Totals([match], sport_of(match)).rows(config)
             pace = rows.get("Average pace") or rows.get("Average speed")
@@ -2693,7 +2760,7 @@ def undo_strava(config, strava, state, activity, args):
     if args.titles and (
         is_our_title(config, details["name"], sport_label(details), details.get("distance"),
                      details.get("description"))
-        or details["name"] == f"{sport_label(details)}: "
+        or without_holiday(details["name"]) == f"{sport_label(details)}: "
         f"{facts_title(details, config['titles']['units'], config['titles']['avoid'])}"
     ):
         title = default_title(details)
