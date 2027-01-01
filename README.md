@@ -356,8 +356,10 @@ change who can see the posts, set `visibility` under `[mastodon]` to `"unlisted"
 Threads is free, but needs an app of your own at Meta. Only you use it, so it doesn't need
 Meta's review.
 
-1. Sign in at [Meta for Developers](https://developers.facebook.com/apps) and create an app with
-   the use case "Access the Threads API".
+1. Sign in to Facebook, then [register as a Meta
+   developer](https://developers.facebook.com/async/registration). Without that, Meta's other
+   pages say "Page Not Found". Then [create an app](https://developers.facebook.com/apps) with the
+   use case "Access the Threads API".
 2. In the settings of that use case, add the permissions `threads_content_publish` and
    `threads_manage_replies`. `threads_basic` is already there.
 3. Also there, enter `https://activity-soundtrack.meta/` as the redirect URL, and as the other two
