@@ -158,9 +158,6 @@ class Fake(BaseHTTPRequestHandler):
             return self.reply(srv.toots[key])
         if url.path.startswith("/thr/"):
             return self.threads(srv, url.path.removeprefix("/thr"), query, form)
-        if url.path == "/beat":
-            srv.beats += 1
-            return self.reply({"ok": True}, 200 if srv.alerts_work else 500)
 
         if url.path == "/xrpc/com.atproto.identity.resolveHandle":
             assert query["handle"] == "me.example"
@@ -315,7 +312,7 @@ class EndToEnd(unittest.TestCase):
         self.srv.scrobbles, self.srv.tz = [], 0
         self.srv.toots, self.srv.toot_length, self.srv.lost_answer = {}, 500, None
         self.srv.containers, self.srv.threads, self.srv.thread_token = [], [], "long"
-        self.srv.hiccups, self.srv.container_status, self.srv.beats = 0, None, 0
+        self.srv.hiccups, self.srv.container_status = 0, None
         self.srv.blog, self.srv.blog_logins, self.srv.blog_works = [], set(), True
         self.srv.band_busy = 0
         self.srv.band_queries, self.srv.recordings, self.srv.band_urls = [], [], []
@@ -1203,27 +1200,6 @@ class EndToEnd(unittest.TestCase):
         with self.assertRaisesRegex(app.ApiError, "Libre.fm reported"):
             self.found()
 
-    def test_heartbeat(self):
-        self.config["alerts"]["heartbeat_url"] = f"http://127.0.0.1:{self.srv.server_port}/beat"
-
-        class Stop(Exception):
-            pass
-
-        def rounds(*problems):
-            with mock.patch.object(app, "check", side_effect=problems), \
-                    mock.patch.object(app.time, "sleep", side_effect=[None] * (len(problems) - 1) + [Stop]), \
-                    self.assertLogs("activity-soundtrack"), self.assertRaises(Stop):
-                app.cmd_run(self.config, self.dir, None)
-
-        rounds(None, app.ApiError("x"), KeyError("x"))  # the last one means it's broken
-        self.assertEqual(self.srv.beats, 2)
-        self.srv.alerts_work = False
-        rounds(None, None)
-        self.assertEqual(self.srv.beats, 4)
-        self.srv.alerts_work = True
-        with mock.patch.object(app, "load_config", return_value=self.config):
-            self.assertIn("Heartbeat sent", self.cli("test-alert")[1])
-
     def use_wordpress(self, posts, **activities):
         lib = self.use_garmin(**activities)
         self.config["wordpress"].update(
@@ -2093,7 +2069,6 @@ class Config(unittest.TestCase):
             ("Mastodon needs both 'url' and 'token'", {"MASTODON_TOKEN": ""}),
             ("Threads needs both", {"THREADS_APP_ID": ""}), ("https", {"MASTODON_URL": "http://m"}),
             ("public, unlisted", {"MASTODON_VISIBILITY": "x"}), ("Garmin's data", {"GARMIN_ENABLED": ""}),
-            ("ALERTS_HEARTBEAT_URL", {"ALERTS_HEARTBEAT_URL": "kuma"}),
         ):
             with self.assertRaisesRegex(app.ConfigError, error):
                 self.load(**{**env, **change})

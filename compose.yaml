@@ -43,7 +43,6 @@ services:
       WORDPRESS_POSTS: ${WORDPRESS_POSTS:-}
       WORDPRESS_STATUS: ${WORDPRESS_STATUS:-}
       ALERTS_URL: ${ALERTS_URL:-}
-      ALERTS_HEARTBEAT_URL: ${ALERTS_HEARTBEAT_URL:-}
       SERVICE_LOG_EVERY_CHECK: ${SERVICE_LOG_EVERY_CHECK:-}
     volumes:
       - ${APP_DIR:-.}/config:/etc/activity-soundtrack:ro

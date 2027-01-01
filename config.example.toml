@@ -183,6 +183,3 @@ units = "km"
 # url = ""
 # Only for ntfy topics that need an access token.
 # token = ""
-# An address to call after every check, so that a monitor such as Uptime Kuma can tell you
-# when this program has stopped.
-# heartbeat_url = ""

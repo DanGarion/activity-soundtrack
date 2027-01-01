@@ -196,7 +196,6 @@ DEFAULTS = {
     "alerts": {
         "url": "",
         "token": "",
-        "heartbeat_url": "",
     },
 }
 
@@ -320,9 +319,8 @@ def load_config(path):
         raise ConfigError("units must be km or mi")
     if config["titles"]["holidays"] not in ("off", "us"):
         raise ConfigError(f"{setting('titles', 'holidays')} must be off or us")
-    for key in ("url", "heartbeat_url"):
-        if config["alerts"][key] and not config["alerts"][key].startswith(("https://", "http://")):
-            raise ConfigError(f"{setting('alerts', key)} should start with https://")
+    if config["alerts"]["url"] and not config["alerts"]["url"].startswith(("https://", "http://")):
+        raise ConfigError(f"{setting('alerts', 'url')} should start with https://")
     for network in NETWORKS:
         section, login = network.section, config[network.section]
         given = [bool(login[key]) for key in network.login]
@@ -2764,16 +2762,6 @@ def send_alert(config, text):
     return True
 
 
-def send_heartbeat(config):
-    """Tell a monitor, such as Uptime Kuma, that this still runs. True if that worked."""
-    try:
-        http("GET", config["alerts"]["heartbeat_url"])
-    except ApiError as e:
-        log.warning("heartbeat not sent: %s", e)
-        return False
-    return True
-
-
 def report_problem(config, state, what, error, now):
     """Send one alert if `what` keeps failing. Short troubles fix themselves."""
     if not config["alerts"]["url"]:
@@ -3091,7 +3079,7 @@ def cmd_run(config, state_dir, args):
             if not state.data.get("threads_login"):
                 log.warning("not connected to Threads yet; run 'activity-soundtrack threads-auth'")
     while True:
-        delay, alive = interval, True
+        delay = interval
         try:
             with locked_state(state_dir) as state:
                 check(config, state)
@@ -3103,9 +3091,6 @@ def cmd_run(config, state_dir, args):
             log.error("%s", e)
         except Exception:
             log.exception("unexpected error; will retry")
-            alive = False
-        if alive and config["alerts"]["heartbeat_url"]:
-            send_heartbeat(config)
         time.sleep(delay)
 
 
@@ -3530,17 +3515,11 @@ def cmd_wordpress(config, state_dir, args):
 
 
 def cmd_test_alert(config, state_dir, args):
-    alerts = config["alerts"]
-    if not alerts["url"] and not alerts["heartbeat_url"]:
+    if not config["alerts"]["url"]:
         raise ConfigError("set 'url' in [alerts] or ALERTS_URL first")
-    if alerts["url"]:
-        if not send_alert(config, "This is a test. Alerts are working."):
-            raise ApiError("the alert was not accepted; see above")
-        print("Alert sent. Check that it arrived.")
-    if alerts["heartbeat_url"]:
-        if not send_heartbeat(config):
-            raise ApiError("the heartbeat was not accepted; see above")
-        print("Heartbeat sent. Check that your monitor shows it.")
+    if not send_alert(config, "This is a test. Alerts are working."):
+        raise ApiError("the alert was not accepted; see above")
+    print("Sent. Check that it arrived.")
 
 
 def cmd_threads_auth(config, state_dir, args):

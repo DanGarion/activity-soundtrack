@@ -22,8 +22,7 @@ If you like, it can also:
 - [write a weekly roundup](#wordpress-posts-optional), or a post for each activity, on your
   WordPress blog
 - give activities without songs a title and a post too
-- [alert you](#alerts-optional) through ntfy or Discord when something stops working, and tell
-  Uptime Kuma that it's still running
+- [alert you](#alerts-optional) through ntfy or Discord when something stops working
 
 It runs in the background, watches for new Strava activities, and looks up your
 listens on [one of these](#where-your-songs-come-from):
@@ -137,7 +136,6 @@ in both, the variable wins.
 | Weekly roundup or each activity | `posts` under `[wordpress]` | `WORDPRESS_POSTS` |
 | Drafts, or publish right away | `status` under `[wordpress]` | `WORDPRESS_STATUS` |
 | Alerts | `url` under `[alerts]` | `ALERTS_URL` |
-| Signal that it's still running | `heartbeat_url` under `[alerts]` | `ALERTS_HEARTBEAT_URL` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
 [config.example.toml](config.example.toml) describes the rest. Their variables
@@ -192,7 +190,7 @@ older activities, or to look before you turn something on.
 | `activity-soundtrack undo FIRST [LAST]` | Takes them off again |
 | `activity-soundtrack bluesky [ID]` | Shows the [Bluesky post](#posts-on-bluesky-mastodon-and-threads-optional). `--post` posts it. `mastodon` and `threads` work the same |
 | `activity-soundtrack wordpress [DATE or ID]` | Shows the [WordPress post](#wordpress-posts-optional). `--post` adds it |
-| `activity-soundtrack test-alert` | Sends a test [alert](#alerts-optional) and heartbeat |
+| `activity-soundtrack test-alert` | Sends a test [alert](#alerts-optional) |
 
 What's in brackets can be left out. An ID is the number in the activity's address on Strava;
 without one, it's your latest activity, or last week for a weekly roundup. With `--dry-run`, `process`, `backfill` and `undo`
@@ -227,11 +225,7 @@ and another when it works again. Set `url` under `[alerts]` to one of:
 
 Then try it: `docker exec activity-soundtrack activity-soundtrack test-alert`
 
-If the program itself has stopped, it can't tell you. For that, use a monitor that expects a
-regular signal, such as [Uptime Kuma](https://github.com/louislam/uptime-kuma) or
-[Healthchecks](https://healthchecks.io). In Uptime Kuma, add a monitor of the type Push with a
-heartbeat interval of 1200 seconds, and set `heartbeat_url` under `[alerts]` to its address. It's
-called after every check, normally every 5 minutes, but after 15 if Strava asks to slow down.
+If the program itself has stopped, it can't tell you.
 
 ## Add songs to older activities
 
