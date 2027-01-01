@@ -14,11 +14,13 @@ If you like, it can also:
 
 - [show your pace during each song](#pace-for-each-song-optional), with medals for the
   fastest, as above
-- [replace titles like "Morning Run"](#new-titles-optional) with a song you played
+- [replace titles like "Morning Run"](#new-titles-optional) with a song you played, and mark
+  American holidays 🎃
 - [add songs to older activities](#add-songs-to-older-activities)
 - [post new activities on Bluesky](#bluesky-posts-optional)
 - [write a weekly roundup](#wordpress-posts-optional), or a post for each activity, on your
   WordPress blog
+- give activities without songs a title and a post too
 - [alert you](#alerts-optional) through ntfy or Discord when something stops working
 
 It runs in the background, watches for new Strava activities, and looks up your
@@ -91,7 +93,7 @@ If your Maloja server uses a private certificate, uncomment the line for it in
 - **Updates:** pull the new image and redeploy. What changed is listed under
   [Releases](https://github.com/DanGarion/activity-soundtrack/releases).
 - **Versions:** `latest` is the newest release. To choose when to upgrade, use a
-  version such as `1.0.0` in `compose.yaml` instead, or `1.0` to get only fixes.
+  version such as `1.9.0` in `compose.yaml` instead, or `1.9` to get only fixes.
   `edge` is the unreleased code on `main`.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep
   it private.
@@ -130,6 +132,7 @@ in both, the variable wins.
 | Bluesky posts | `handle` and `app_password` under `[bluesky]` | `BLUESKY_HANDLE`, `BLUESKY_APP_PASSWORD` |
 | WordPress posts | `url`, `username` and `app_password` under `[wordpress]` | `WORDPRESS_URL`, `WORDPRESS_USERNAME`, `WORDPRESS_APP_PASSWORD` |
 | Weekly roundup or each activity | `posts` under `[wordpress]` | `WORDPRESS_POSTS` |
+| Drafts, or publish right away | `status` under `[wordpress]` | `WORDPRESS_STATUS` |
 | Alerts | `url` under `[alerts]` | `ALERTS_URL` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
@@ -140,6 +143,27 @@ under `environment` in `compose.yaml`. Separate lists with commas:
 
 Anyone who can manage your containers can read their variables, so keep the client
 secret in the file if that matters to you.
+
+## Commands
+
+With Docker, put `docker exec activity-soundtrack` before these, or `docker exec -it` for the
+first two. The service does the rest by itself, so you only need them for setting up, for
+older activities, or to look before you turn something on.
+
+| Command | What it does |
+| --- | --- |
+| `activity-soundtrack auth` | Connects to Strava |
+| `activity-soundtrack garmin-auth` | Connects to Garmin |
+| `activity-soundtrack process [ID]` | Adds the songs to one activity now, and its new title |
+| `activity-soundtrack backfill FIRST [LAST]` | [Adds songs](#add-songs-to-older-activities) to all activities of some days |
+| `activity-soundtrack undo FIRST [LAST]` | Takes them off again |
+| `activity-soundtrack bluesky [ID]` | Shows the [Bluesky post](#bluesky-posts-optional). `--post` posts it |
+| `activity-soundtrack wordpress [DATE or ID]` | Shows the [WordPress post](#wordpress-posts-optional). `--post` adds it |
+| `activity-soundtrack test-alert` | Sends a test [alert](#alerts-optional) |
+
+What's in brackets can be left out. An ID is the number in the activity's address on Strava;
+without one, it's your latest activity, or last week for a weekly roundup. With `--dry-run`, `process`, `backfill` and `undo`
+only show what they would do.
 
 ## Pace for each song (optional)
 
@@ -174,14 +198,14 @@ If the program itself has stopped, it can't tell you.
 
 ## Add songs to older activities
 
-Give the first and last day. Look at the plan first:
+Give the first and last day, or just one day. Look at the plan first:
 
     docker exec activity-soundtrack activity-soundtrack backfill 2026-10-01 2026-10-31 --dry-run
 
 Drop `--dry-run` to add the songs, on Garmin too if that is on. Activities that already
 list the songs, even from another program, are left alone. Add `--titles` to also replace
-Strava's own titles, by the same [rules](#new-titles-optional). Strava allows about 25 activities every 15 minutes, so a long period
-takes a while; if it's interrupted, run it again.
+Strava's own titles, by the same [rules](#new-titles-optional). Strava allows about 25
+activities every 15 minutes, so a long period takes a while; if it's interrupted, run it again.
 
 To take the songs off again, use `undo` with the same days, and look at the plan first
 here too:
@@ -201,9 +225,9 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
 
 - **A race, or a personal record over 5K or more,** gets a title about that instead:
   `Running: River Trail, Hilly 10K Race`.
-- **Without music,** after waiting 3 hours for songs to arrive (`songs_wait_minutes` under
-  `[service]`), it's named after a
-  segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
+- **Without music,** it's named after a segment you passed:
+  `Trail Running: Oak Ridge (4.6 mi)`. That's after 3 hours, in case songs arrive late. If
+  yours never do, set `songs_wait_minutes` under `[service]` to less.
 - **If nothing stands out,** the title stays. Set `without_songs = true` to have one with the
   day instead, such as `Running: Friday Run (3.2 mi)`.
 
@@ -221,12 +245,12 @@ doesn't allow it.
 
 With [Garmin Connect notes](#garmin-connect-notes-optional) on, the same song is used
 there too, if the activity still has Garmin's own title, such as "Oslo Running".
-Without a song, Garmin's title stays, unless you set `without_songs = true`: then it always gets
-the one with the day, as race, record and segment names come from Strava.
+Without a song, Garmin's title stays, unless you set `without_songs = true`: then it always
+gets the one with the day, as race, record and segment names come from Strava.
 
 Each activity is renamed once at most, and only if it still has one of Strava's own
-English titles. A segment's name can give away
-where you were, so leave this off if you hide your maps.
+English titles. A segment's name can give away where you were, so leave this off if you hide
+your maps.
 
 ## Garmin Connect notes (optional)
 
@@ -268,11 +292,16 @@ Post new activities, with the whole song list in replies:
 
 From then on, each new activity is posted once, an hour after it ends (`delay_minutes`).
 The place and the time of day are left out. Only runs, walks, hikes and rides with a
-distance and songs are posted, and only if everyone can see them on Strava. To post one
-yourself, add its ID and `--post` to the command above.
+distance and songs are posted, and only if everyone can see them on Strava.
 
-To post activities without songs too, set `without_songs = true`. They are posted 3 hours after
-the end, in case songs arrive late. To change that, set `songs_wait_minutes` under `[service]`.
+To post one yourself, such as an older one, add its ID and `--post`. This doesn't check who
+can see it on Strava, but the preview without `--post` does. Nothing is ever posted twice:
+
+    docker exec activity-soundtrack activity-soundtrack bluesky ACTIVITY_ID --post
+
+To post activities without songs too, set `without_songs = true` under `[bluesky]`. They are
+posted 3 hours after the end, in case songs arrive late (`songs_wait_minutes` under
+`[service]`).
 
 A post isn't changed or deleted afterwards, not even by `undo`. For only the first post,
 without the list, set `full_list = false`. To help others find this program, set
@@ -309,42 +338,42 @@ such as your fastest song, and the songs of each activity:
    password. WordPress offers them only on `https` addresses.
 4. Set `url`, `username` and `app_password` under `[wordpress]`, then restart.
 
+Posts are saved as drafts for you to read and publish. To publish them right away, set
+`status = "publish"`. The service writes a post once and doesn't change it afterwards, so you
+can edit or delete it.
+
+### What is posted, and when
+
 Roundups cover Monday to Sunday and are written on Monday at 6:00 in your blog's timezone,
 starting with the week in which you turn this on. For a post about each activity with songs,
 an hour after it ends, set `posts = "each"`.
 
 Activities without songs count in the totals of a roundup, but aren't listed below them. To
-list them too, set `without_songs = true`. With `posts = "each"`, this adds a post about them,
-3 hours after they end in case songs arrive late (`songs_wait_minutes` under `[service]`).
+list them too, set `without_songs = true` under `[wordpress]`. With `posts = "each"`, this
+adds a post about them, 3 hours after they end in case songs arrive late (`songs_wait_minutes`
+under `[service]`).
 
-Posts are saved as drafts for you to read and publish. To publish them right away, set
-`status = "publish"`. The service writes a post once and doesn't change it afterwards, so you can edit or delete
-it.
+Activities that not everyone can see on Strava are left out, also from the totals. The time of
+day is left out too. Heart rate and calories are only added with `health = true`, and
+`compare = false` leaves out the week before.
 
-To add an older one, use `--post` with the command above. If its draft is already there,
-that updates it, for example after you changed a setting. A post that is published or that
-you edited is only overwritten with `--replace`.
+To add an older post, use `--post` with the command above. If its draft is already there, that
+updates it, for example after you changed a setting. A post that is published or that you
+edited is only overwritten with `--replace`.
+
+### Categories, tags and author
 
 To file the posts, name `categories` and `tags`, such as `categories = ["Running"]` and
 `tags = ["running", "music"]`. Missing tags are added. Add the categories in WordPress first,
-as an Author can't: a missing one is left out, with a warning in the log. Without categories, WordPress uses your blog's default one.
+as an Author can't: a missing one is left out, with a warning in the log. Without categories,
+WordPress uses your blog's default one.
 
 To have the posts under your own name, you can set the display name of the app's user to
 yours. Or, to make them really yours once they are published, add
 [soundtrack-author.php](extras/soundtrack-author.php) to your blog, as explained in that file.
 The app can't change a post after that, not even with `--replace`.
 
-Activities that not everyone can see on Strava are left out, also from the totals. The
-time of day is left out too. Heart rate and calories are only added with `health = true`, and
-`compare = false` leaves out the week before.
-
-Posts end with "Made with Activity Soundtrack" and a link to this page, so that others can find
-it. To leave that out, set `credit = false` under `[wordpress]`.
-
-In a roundup, the three most played bands link to their websites. They are looked up on
-[MusicBrainz](https://musicbrainz.org), which is sent their names and up to five songs of each.
-If it isn't clear which band it is, there is no link. To turn this off, set
-`band_links = false`.
+### Places and links
 
 To say where you were, set `place` under `[wordpress]`:
 
@@ -356,6 +385,14 @@ To say where you were, set `place` under `[wordpress]`:
 
 Your route and where it started are never posted. But if you often run in a small park next
 to your home, its name may say more than you want.
+
+In a roundup, the three most played bands link to their websites. They are looked up on
+[MusicBrainz](https://musicbrainz.org), which is sent their names and up to five songs of
+each. If it isn't clear which band it is, there is no link. To turn this off, set
+`band_links = false`.
+
+Posts end with "Made with Activity Soundtrack" and a link to this page, so that others can
+find it. To leave that out, set `credit = false` under `[wordpress]`.
 
 ## How it behaves
 
