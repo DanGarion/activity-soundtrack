@@ -10,22 +10,10 @@ and optionally to its notes on Garmin Connect:
     2. Responsibility – MxPx (9:51 /mi) 🥈
     3. Ocean Avenue – Yellowcard (10:12 /mi) 🥉
 
-If you like, it can also:
+It runs in the background on your own computer or server. When a new activity appears on Strava,
+it looks up what you played at the time and adds the list, usually within minutes.
 
-- [show your pace during each song](#pace-for-each-song-optional), with medals for the
-  fastest, as above
-- [replace titles like "Morning Run"](#new-titles-optional) with a song you played, and mark
-  American holidays 🎃
-- [add songs to older activities](#add-songs-to-older-activities)
-- [post new activities](#posts-on-bluesky-mastodon-and-threads-optional) on Bluesky, Mastodon
-  and Threads
-- [write a weekly roundup](#wordpress-posts-optional), or a post for each activity, on your
-  WordPress blog
-- give activities without songs a title and a post too
-- [alert you](#alerts-optional) through ntfy or Discord when something stops working
-
-It runs in the background, watches for new Strava activities, and looks up your
-listens on [one of these](#where-your-songs-come-from):
+Your songs can come from [one of these](#where-your-songs-come-from):
 
 - [ListenBrainz](https://listenbrainz.org), [teal.fm](https://teal.fm),
   [Libre.fm](https://libre.fm) or, with a Pro subscription, [Last.fm](https://www.last.fm)
@@ -34,17 +22,35 @@ listens on [one of these](#where-your-songs-come-from):
   [multi-scrobbler](https://github.com/FoxxMD/multi-scrobbler) server
 - Plex, through your own [Tautulli](https://tautulli.com) server
 
-It was called strava-soundtrack before version 1.6. If you used it then, see
-[how to update](#update-from-strava-soundtrack).
+Everything else is optional, and off until you turn it on:
 
-Run it with Docker, or [directly on Debian](#install-on-debian-without-docker). Use
-only one at a time: two copies would interfere with each other's logins.
+- [Garmin Connect notes](#garmin-connect-notes-optional): add the songs there too
+- [Pace for each song](#pace-for-each-song-optional), with medals for the fastest, as above
+- [New titles](#new-titles-optional): replace ones like "Morning Run" with a song you played, and
+  mark American holidays 🎃
+- [Posts on Bluesky, Mastodon and Threads](#posts-on-bluesky-mastodon-and-threads-optional) about
+  each new activity
+- [WordPress posts](#wordpress-posts-optional): a weekly roundup, or a post for each activity
+- [Alerts](#alerts-optional) through ntfy or Discord when something stops working
+
+Posts are made from Garmin's data, so they need the Garmin part. Titles and posts also work for
+activities without songs, if you want. You can also
+[add songs to older activities](#add-songs-to-older-activities).
 
 ## Before you start
 
-Create an API application at <https://www.strava.com/settings/api>, with
-**Authorization Callback Domain** set to `localhost`. Strava requires a paid
-subscription for API access since June 2026.
+You need:
+
+- **A Strava API application.** Create one at <https://www.strava.com/settings/api>, with
+  **Authorization Callback Domain** set to `localhost`. The page then shows your client ID and
+  client secret. Since June 2026, this needs a paid Strava subscription.
+- **A place that records what you listen to**, from the list above.
+- **A computer that's always on**, with Docker, or
+  [Debian without Docker](#install-on-debian-without-docker). Don't run two copies at once: they
+  would interfere with each other's logins.
+
+Did you use this when it was called strava-soundtrack? See
+[how to update](#update-from-strava-soundtrack).
 
 ## Install with Docker
 
@@ -57,37 +63,45 @@ and ARM machines, such as a Raspberry Pi with a 64-bit system.
        cd /opt/activity-soundtrack-docker
        chown -R 1000:1000 . && chmod 700 config data
 
-2. Choose how to [configure it](#configuration): with variables in step 3, or with
-   a file:
+2. Get the settings file, and fill in your Strava client ID and secret and
+   [where your songs come from](#where-your-songs-come-from):
 
        curl -fsSL -o config/config.toml https://raw.githubusercontent.com/DanGarion/activity-soundtrack/main/config.example.toml
        chown 1000:1000 config/config.toml && chmod 600 config/config.toml
+       nano config/config.toml
 
-3. Deploy [compose.yaml](compose.yaml) with your stack manager, or with
-   `docker compose up -d`. It needs no other files. Set these variables:
+   You can also skip the file and use [variables](#configuration) in the next step.
+
+3. Deploy [compose.yaml](compose.yaml) with your stack manager, such as Portainer or Dockhand, or
+   with `docker compose up -d`. It needs no other files. Set these variables there, or in a file
+   named `.env` next to it:
 
    | Variable | Value |
    | --- | --- |
    | `APP_DIR` | `/opt/activity-soundtrack-docker` |
    | `PUID`, `PGID` | The folder's owner, if not 1000 |
-   | Settings | Any from the table below, unless they are in the file |
 
-4. Connect to Strava. The browser can be on another computer:
+4. Connect to Strava:
 
        docker exec -it activity-soundtrack activity-soundtrack auth
 
+   Open the address it shows, in a browser on any computer, and allow access. The browser then
+   goes to a page that doesn't load, which is fine. Copy that page's full address and paste it
+   into the terminal.
+
 5. See the songs for your latest activity, without changing anything:
 
-       docker exec -it activity-soundtrack activity-soundtrack process --dry-run
+       docker exec activity-soundtrack activity-soundtrack process --dry-run
 
-   Drop `--dry-run` to add them.
+   To add them, run it again without `--dry-run`. New activities are handled by themselves from
+   now on.
 
 If your own music server uses a private certificate, uncomment the line for it in
 `compose.yaml`.
 
 - **Logs:** `docker logs -f -t activity-soundtrack`. New activities, songs found and
   updates are logged. To see every check too, turn on `log_every_check`.
-- **After a change:** `docker restart activity-soundtrack` if it was in the file, or
+- **After changing a setting:** `docker restart activity-soundtrack` if it was in the file, or
   redeploy if it was a variable.
 - **Updates:** pull the new image and redeploy. What changed is listed under
   [Releases](https://github.com/DanGarion/activity-soundtrack/releases).
@@ -96,34 +110,30 @@ If your own music server uses a private certificate, uncomment the line for it i
   `edge` is the unreleased code on `main`.
 - **Backups:** `APP_DIR` holds your Strava secret and logins. Back it up, and keep
   it private.
-
-### Update from strava-soundtrack
-
-The program and its image have a new name since version 1.6. The old image gets no more
-updates. Your settings, logins and data stay as they are.
-
-- **Docker:** stop and remove the old container, for example with `docker rm -f
-  strava-soundtrack`. Then replace your stack's compose file with the new
-  [compose.yaml](compose.yaml), keep your variables, and deploy.
-- **Debian without Docker:** in your clone, `git pull` and `./install.sh`. It moves
-  everything to the new name.
-
-In your own scripts, change `strava-soundtrack` to `activity-soundtrack`.
+- **Uninstall:** remove the stack, then delete the folder in `APP_DIR`.
 
 ## Configuration
 
-You need your Strava client ID and secret, and exactly one source of listens. Put
-them in `config.toml`, in environment variables, or some in each. If a setting is
-in both, the variable wins.
+Settings go in `config.toml`. This is enough to start with:
+
+    [strava]
+    client_id = "12345"
+    client_secret = "0123456789abcdef"
+
+    [listenbrainz]
+    username = "you"
+
+In [config.example.toml](config.example.toml), which explains every setting, the optional ones
+start with a `#`. To use one, remove the `#` and change the value. Restart after any change.
+
+Instead of the file, you can use environment variables, or some of each. If a setting is in both,
+the variable wins. These are the main ones:
 
 | Setting | In the file | Variable |
 | --- | --- | --- |
 | Strava client ID | `client_id` under `[strava]` | `STRAVA_CLIENT_ID` |
 | Strava client secret | `client_secret` under `[strava]` | `STRAVA_CLIENT_SECRET` |
-| ListenBrainz username | `username` under `[listenbrainz]` | `LISTENBRAINZ_USERNAME` |
-| Maloja address | `url` under `[maloja]` | `MALOJA_URL` |
-| teal.fm handle | `handle` under `[tealfm]` | `TEALFM_HANDLE` |
-| Another source | [See below](#where-your-songs-come-from) | |
+| Where your songs come from | [See below](#where-your-songs-come-from) | Such as `MALOJA_URL` |
 | Garmin notes | `enabled` under `[garmin]` | `GARMIN_ENABLED` |
 | New titles | `enabled` under `[titles]` | `TITLES_ENABLED` |
 | Style of new titles | `style` under `[titles]` | `TITLES_STYLE` |
@@ -138,31 +148,37 @@ in both, the variable wins.
 | Alerts | `url` under `[alerts]` | `ALERTS_URL` |
 | Log every check | `log_every_check` under `[service]` | `SERVICE_LOG_EVERY_CHECK` |
 
-[config.example.toml](config.example.toml) describes the rest. Their variables
-follow the same pattern, such as `SERVICE_POLL_MINUTES` or `FORMAT_HEADER`; add them
-under `environment` in `compose.yaml`. Separate lists with commas:
-`SERVICE_SPORT_TYPES=Run,Ride`. An empty variable counts as not set.
+Every other setting has a variable too, named after its section and setting: `poll_minutes`
+under `[service]` is `SERVICE_POLL_MINUTES`. If it isn't in `compose.yaml` yet, add it there under
+`environment`. Separate lists with commas: `SERVICE_SPORT_TYPES=Run,Ride`. An empty variable
+counts as not set.
 
 Anyone who can manage your containers can read their variables, so keep the client
 secret in the file if that matters to you.
 
 ## Where your songs come from
 
-Use one of these. To switch, empty the old one first.
+Fill in exactly one of these. To switch, empty the old one first.
 
 | Source | Settings | Good to know |
 | --- | --- | --- |
 | ListenBrainz | `username` under `[listenbrainz]` | |
 | Maloja | `url` under `[maloja]` | |
-| Koito | `url` under `[koito]` | Also needs `api_key` if your server asks for a login |
-| multi-scrobbler | `url` under `[multiscrobbler]` | Also needs `api_key`, a read key from its account settings, if it has an admin password. Uses all its sources, or only those named in `sources`. Made for version 0.21 |
+| Koito | `url` under `[koito]` | Set `api_key` too if your server asks for a login |
+| multi-scrobbler | `url` under `[multiscrobbler]` | Made for version 0.21. See below |
 | Plex | `url`, `api_key` and `user` under `[tautulli]` | `user` is your Plex username. Songs skipped within 30 seconds are left out |
 | teal.fm | `handle` under `[tealfm]` | |
 | Last.fm | `username` and `api_key` under `[lastfm]` | Needs a paid Pro subscription |
 | Libre.fm | `username` under `[librefm]` | |
 
+An address is the one you open in your browser, such as `http://192.168.1.10:42010`. It must be
+reachable from where this runs, so with Docker, `localhost` doesn't work.
+
+**multi-scrobbler:** if it has an admin password, set `api_key` to a read key from its settings,
+under Account. All its sources count, unless you name some: `sources = ["My Spotify"]`.
+
 **Last.fm** only gives API keys to people with a Pro subscription, and asks for a credit
-wherever its data is shown. So the song list ends with "Powered by AudioScrobbler and Last.fm"
+wherever its data is shown. So song lists then end with "Powered by AudioScrobbler and Last.fm"
 and a link. Without Pro, ListenBrainz can
 [import your Last.fm listens](https://listenbrainz.org/add-data/) for free. Listens that take
 more than a day to arrive there will be missed.
@@ -171,34 +187,29 @@ more than a day to arrive there will be missed.
 which a song list in a description is. But ListenBrainz and multi-scrobbler can both follow
 what you play on Spotify.
 
-A song that was already playing when you started is only listed if the source knows its length,
-which Last.fm and Libre.fm don't say.
+## Garmin Connect notes (optional)
 
-## Commands
+Garmin has no official way to write notes, so this uses the unofficial
+[garminconnect](https://github.com/cyberjunky/python-garminconnect) package. It
+signs in as you, isn't supported by Garmin, and can stop working when Garmin
+changes something.
 
-With Docker, put `docker exec activity-soundtrack` before these, or `docker exec -it` for the
-first three. The service does the rest by itself, so you only need them for setting up, for
-older activities, or to look before you turn something on.
+1. Sign in with your Garmin account. Your password isn't saved, but the login it gives is, in
+   the data folder. Treat that like a password.
 
-| Command | What it does |
-| --- | --- |
-| `activity-soundtrack auth` | Connects to Strava |
-| `activity-soundtrack garmin-auth` | Connects to Garmin |
-| `activity-soundtrack threads-auth` | Connects to Threads |
-| `activity-soundtrack process [ID]` | Adds the songs to one activity now, and its new title |
-| `activity-soundtrack backfill FIRST [LAST]` | [Adds songs](#add-songs-to-older-activities) to all activities of some days |
-| `activity-soundtrack undo FIRST [LAST]` | Takes them off again |
-| `activity-soundtrack bluesky [ID]` | Shows the [Bluesky post](#posts-on-bluesky-mastodon-and-threads-optional). `--post` posts it. `mastodon` and `threads` work the same |
-| `activity-soundtrack wordpress [DATE or ID]` | Shows the [WordPress post](#wordpress-posts-optional). `--post` adds it |
-| `activity-soundtrack test-alert` | Sends a test [alert](#alerts-optional) |
+       docker exec -it activity-soundtrack activity-soundtrack garmin-auth
 
-What's in brackets can be left out. An ID is the number in the activity's address on Strava;
-without one, it's your latest activity, or last week for a weekly roundup. With `--dry-run`, `process`, `backfill` and `undo`
-only show what they would do.
+2. Set `enabled = true` under `[garmin]`, or `GARMIN_ENABLED=true`, then restart.
+3. Check that it finds your latest activity on Garmin too:
+
+       docker exec activity-soundtrack activity-soundtrack process --dry-run
+
+Activities still come from Strava; the Garmin one is matched by start time. If
+Garmin fails, Strava is unaffected and Garmin is retried for 24 hours.
 
 ## Pace for each song (optional)
 
-Turn on `pace` under `[format]` to see how fast you went during each song:
+Set `pace = true` under `[format]` to see how fast you went during each song:
 
     1. Sweetness – Jimmy Eat World (9:34 /mi) 🥇
     2. Chick Magnet – MxPx (10:12 /mi) 🥉
@@ -209,56 +220,21 @@ Turn on `pace` under `[format]` to see how fast you went during each song:
 The three fastest get a medal if at least three songs have a pace, and the slowest gets
 a 🐢 if at least five do.
 
-Pauses don't count. Rides show the speed instead. It depends on when the listening
-service says a song started, so treat it as approximate. In
-[Garmin's notes](#garmin-connect-notes-optional), the pace comes from Garmin's own
+Pauses don't count. Rides show the speed instead. `units` under `[titles]` sets miles or
+kilometres. It depends on when the listening service says a song started, so treat it as
+approximate. In [Garmin's notes](#garmin-connect-notes-optional), the pace comes from Garmin's own
 recording, as Strava doesn't allow passing its data on, so it can differ slightly.
-
-## Alerts (optional)
-
-Get a message when a login has expired, or when something else has failed for 6 hours,
-and another when it works again. Set `url` under `[alerts]` to one of:
-
-- **[ntfy](https://ntfy.sh):** a topic, such as `https://ntfy.sh/a-name-nobody-can-guess`.
-  Anyone who knows the name can read it. For a protected topic, set `token` too.
-- **Discord:** a webhook address, from the channel's settings under Integrations.
-
-Then try it: `docker exec activity-soundtrack activity-soundtrack test-alert`
-
-If the program itself has stopped, it can't tell you.
-
-## Add songs to older activities
-
-Give the first and last day, or just one day. Look at the plan first:
-
-    docker exec activity-soundtrack activity-soundtrack backfill 2026-10-01 2026-10-31 --dry-run
-
-Drop `--dry-run` to add the songs, on Garmin too if that is on. Activities that already
-list the songs, even from another program, are left alone. Add `--titles` to also replace
-Strava's own titles, by the same [rules](#new-titles-optional). Strava allows about 25
-activities every 15 minutes, so a long period takes a while; if it's interrupted, run it again.
-
-To take the songs off again, use `undo` with the same days, and look at the plan first
-here too:
-
-    docker exec activity-soundtrack activity-soundtrack undo 2026-10-01 2026-10-31 --dry-run
-
-It only removes lists in the current `header` and `line` format that you haven't edited,
-and keeps the rest of the text. Add `--titles` to also turn this program's titles back
-into ones like "Morning Run". Those are made from the start time, so they can differ a
-little from the original.
 
 ## New titles (optional)
 
-Turn on `enabled` under `[titles]` to replace titles like "Morning Run" with the sport
-and a song you played, such as `Running: Way Away (3.2 mi)`. Song titles with
-words that suit a workout are preferred, and the same one isn't used twice in a week.
+Set `enabled = true` under `[titles]` to replace titles like "Morning Run" with the sport and a
+song you played, such as `Running: Way Away (3.2 mi)`. For miles, also set `units = "mi"`. Song
+titles with words that suit a workout are preferred, and the same one isn't used twice in a week.
 
 - **A race, or a personal record over 5K or more,** gets a title about that instead:
   `Running: River Trail, Hilly 10K Race`.
 - **Without music,** it's named after a segment you passed:
-  `Trail Running: Oak Ridge (4.6 mi)`. That's after 3 hours, in case songs arrive late. If
-  yours never do, set `songs_wait_minutes` under `[service]` to less.
+  `Trail Running: Oak Ridge (4.6 mi)`, [3 hours](#how-it-behaves) after it ends.
 - **If nothing stands out,** the title stays. Set `without_songs = true` to have one with the
   day instead, such as `Running: Friday Run (3.2 mi)`.
 
@@ -283,24 +259,6 @@ Each activity is renamed once at most, and only if it still has one of Strava's 
 English titles. A segment's name can give away where you were, so leave this off if you hide
 your maps.
 
-## Garmin Connect notes (optional)
-
-Garmin has no official way to write notes, so this uses the unofficial
-[garminconnect](https://github.com/cyberjunky/python-garminconnect) package. It
-signs in as you, isn't supported by Garmin, and can stop working when Garmin
-changes something.
-
-1. Sign in. Your password is not saved, but the login it gives is, in the data
-   folder. Treat that like a password.
-
-       docker exec -it activity-soundtrack activity-soundtrack garmin-auth
-
-2. Set `enabled = true` under `[garmin]`, or `GARMIN_ENABLED=true`, then restart.
-3. `process --dry-run` now also shows which Garmin activity matches.
-
-Activities still come from Strava; the Garmin one is matched by start time. If
-Garmin fails, Strava is unaffected and Garmin is retried for 24 hours.
-
 ## Posts on Bluesky, Mastodon and Threads (optional)
 
 Post new activities, with the whole song list in replies:
@@ -320,36 +278,44 @@ Post new activities, with the whole song list in replies:
 
    For the other two, use `mastodon` or `threads` instead of `bluesky`.
 
-3. Connect your account, as described below, then restart. You can use one network, or several.
+3. Connect your account on [Bluesky](#connect-to-bluesky), [Mastodon](#connect-to-mastodon) or
+   [Threads](#connect-to-threads), or several of them, then restart.
 
-   **Bluesky:** in its settings, under "Privacy and security", make an app password. Set
-   `handle` and `app_password` under `[bluesky]`.
+From then on, each new activity is posted once, an hour after it ends. The place and the time of
+day are left out. Only runs, walks, hikes and rides with a distance and songs are posted, and only
+if everyone can see them on Strava.
 
-   **Mastodon:** on your server's website, under Preferences, Development, add an application
-   with only the scope `write:statuses`. Set `url` under `[mastodon]` to your server's address,
-   such as `https://mastodon.social`, and `token` to the application's access token.
-
-   **Threads:** see [below](#connect-to-threads).
-
-From then on, each new activity is posted once, an hour after it ends (`delay_minutes`).
-The place and the time of day are left out. Only runs, walks, hikes and rides with a
-distance and songs are posted, and only if everyone can see them on Strava.
-
-To post one yourself, such as an older one, add its ID and `--post`. This doesn't check who
-can see it on Strava, but the preview without `--post` does. Nothing is ever posted twice:
+To post one yourself, such as an older one, add its ID and `--post`:
 
     docker exec activity-soundtrack activity-soundtrack bluesky ACTIVITY_ID --post
 
-To post activities without songs too, set `without_songs = true` under `[bluesky]`,
-`[mastodon]` or `[threads]`. They are posted 3 hours after the end, in case songs arrive late
-(`songs_wait_minutes` under `[service]`).
+This doesn't check who can see it on Strava, but the preview without `--post` tells you. Nothing is
+posted twice, and a post isn't changed or deleted afterwards, not even by `undo`.
 
-A post isn't changed or deleted afterwards, not even by `undo`. For only the first post,
-without the list, set `full_list = false`. To help others find this program, set
-`credit = true`: the last reply then ends with a link to it. Each network has its own settings.
+Each network has its own settings, under `[bluesky]`, `[mastodon]` and `[threads]`:
 
-On Mastodon, only the first post is in the public timelines, and the replies are unlisted. To
-change who can see the posts, set `visibility` under `[mastodon]` to `"unlisted"` or `"private"`.
+| Setting | What it does |
+| --- | --- |
+| `without_songs = true` | Also posts activities without songs, [3 hours](#how-it-behaves) after they end |
+| `full_list = false` | Only makes the first post, without the song list |
+| `delay_minutes = 60` | How long to wait after an activity ends |
+| `credit = true` | Ends the last reply with a link to this program, to help others find it |
+
+### Connect to Bluesky
+
+1. In Bluesky's settings, under "Privacy and security", "App passwords", add one.
+2. Set `handle`, such as `"you.bsky.social"`, and `app_password` under `[bluesky]`.
+
+### Connect to Mastodon
+
+1. On your server's website, go to Preferences, Development, and click "New application".
+2. Give it a name, and leave the redirect URI as it is. Under scopes, tick only `write:statuses`.
+3. After submitting, click the application's name and copy "Your access token".
+4. Under `[mastodon]`, set `token` to it, and `url` to the address of your server, without your
+   name, such as `"https://mastodon.social"`.
+
+Only the first post is in the public timelines, and the replies are unlisted. To change who can see
+the posts, set `visibility` to `"unlisted"`, or to `"private"` for only your followers.
 
 ### Connect to Threads
 
@@ -357,19 +323,25 @@ Threads is free, but needs an app of your own at Meta. Only you use it, so it do
 Meta's review.
 
 1. Sign in to Facebook, then [register as a Meta
-   developer](https://developers.facebook.com/async/registration). Without that, Meta's other
-   pages say "Page Not Found". Then [create an app](https://developers.facebook.com/apps) with the
-   use case "Access the Threads API".
-2. In the settings of that use case, add the permissions `threads_content_publish` and
+   developer](https://developers.facebook.com/async/registration). Until you have, Meta's page for
+   the next step says "Page Not Found".
+2. [Create an app](https://developers.facebook.com/apps) with the use case "Access the Threads
+   API". Open that use case, and add the permissions `threads_content_publish` and
    `threads_manage_replies`. `threads_basic` is already there.
-3. Also there, enter `https://activity-soundtrack.meta/` as the redirect URL, and pick it from the
-   list that drops down, or it can't be saved. Use the same for the other two addresses. That page
-   doesn't exist, which is fine: you only need the address that your browser ends up at. Copy the
-   Threads app ID and Threads app secret, which differ from the ID and secret of the app itself.
-4. Under App roles, Roles, add your own Threads account as a Threads Tester. Then accept the
-   invitation on the [Threads website](https://www.threads.com/settings/account), under "Website
-   permissions".
-5. Set `app_id` and `app_secret` under `[threads]`, restart, and sign in once:
+3. In the settings of the use case, enter this as the redirect URL, and pick it from the list that
+   drops down, or it can't be saved:
+
+       https://activity-soundtrack.meta/
+
+   Enter the same for the deauthorize and data deletion addresses. That page doesn't exist, which
+   is fine.
+4. Under App roles, Roles, click "Add People" and add your own Threads account as a Threads
+   Tester. Then accept the invitation in your [Threads
+   settings](https://www.threads.com/settings/account), under "Website permissions".
+5. Back in the settings of the use case, copy the Threads app ID and Threads app secret. They
+   differ from the ID and secret of the app itself. Set them as `app_id` and `app_secret` under
+   `[threads]`, and restart.
+6. Sign in once, in the same way as for Strava:
 
        docker exec -it activity-soundtrack activity-soundtrack threads-auth
 
@@ -420,8 +392,7 @@ an hour after it ends, set `posts = "each"`.
 
 Activities without songs count in the totals of a roundup, but aren't listed below them. To
 list them too, set `without_songs = true` under `[wordpress]`. With `posts = "each"`, this
-adds a post about them, 3 hours after they end in case songs arrive late (`songs_wait_minutes`
-under `[service]`).
+adds a post about them, [3 hours](#how-it-behaves) after they end.
 
 Activities that not everyone can see on Strava are left out, also from the totals. The time of
 day is left out too. Heart rate and calories are only added with `health = true`, and
@@ -464,6 +435,64 @@ each. If it isn't clear which band it is, there is no link. To turn this off, se
 Posts end with "Made with Activity Soundtrack" and a link to this page, so that others can
 find it. To leave that out, set `credit = false` under `[wordpress]`.
 
+## Alerts (optional)
+
+Get a message when a login has expired, or when something else has failed for 6 hours,
+and another when it works again. Set `url` under `[alerts]` to one of:
+
+- **[ntfy](https://ntfy.sh):** a topic, such as `https://ntfy.sh/a-name-nobody-can-guess`.
+  Anyone who knows the name can read it. For a protected topic, set `token` too.
+- **Discord:** a webhook address, from the channel's settings under Integrations.
+
+Then try it: `docker exec activity-soundtrack activity-soundtrack test-alert`
+
+If the whole program has stopped, no alert is sent.
+
+## Add songs to older activities
+
+Give the first and last day, or just one day. Look at the plan first:
+
+    docker exec activity-soundtrack activity-soundtrack backfill 2026-10-01 2026-10-31 --dry-run
+
+Drop `--dry-run` to add the songs, on Garmin too if that is on. Activities that already
+list the songs, even from another program, are left alone. Add `--titles` to also replace
+Strava's own titles, by the same [rules](#new-titles-optional). Strava allows about 25
+activities every 15 minutes, so a long period takes a while; if it's interrupted, run it again.
+
+To take the songs off again, use `undo` with the same days, and look at the plan first
+here too:
+
+    docker exec activity-soundtrack activity-soundtrack undo 2026-10-01 2026-10-31 --dry-run
+
+It only removes lists in the current `header` and `line` format that you haven't edited,
+and keeps the rest of the text. Add `--titles` to also turn this program's titles back
+into ones like "Morning Run". Those are made from the start time, so they can differ a
+little from the original.
+
+## Commands
+
+With Docker, put `docker exec activity-soundtrack` before these, or `docker exec -it` for the
+first three. New activities are handled without any of these. You only need them for setting up,
+for older activities, or to look before you turn something on.
+
+| Command | What it does |
+| --- | --- |
+| `activity-soundtrack auth` | Connects to Strava |
+| `activity-soundtrack garmin-auth` | Connects to Garmin |
+| `activity-soundtrack threads-auth` | Connects to Threads |
+| `activity-soundtrack process [ID]` | Adds the songs to one activity now, and its new title |
+| `activity-soundtrack backfill FIRST [LAST]` | [Adds songs](#add-songs-to-older-activities) to all activities of some days |
+| `activity-soundtrack undo FIRST [LAST]` | [Takes them off](#add-songs-to-older-activities) again |
+| `activity-soundtrack bluesky [ID]` | Shows the [Bluesky post](#posts-on-bluesky-mastodon-and-threads-optional). `--post` posts it. `mastodon` and `threads` work the same |
+| `activity-soundtrack wordpress [DATE or ID]` | Shows the [WordPress post](#wordpress-posts-optional). `--post` adds it |
+| `activity-soundtrack test-alert` | Sends a test [alert](#alerts-optional) |
+
+- **`[ID]`:** what's in brackets can be left out. The ID is the number in the activity's address
+  on Strava. Without one, it's your latest activity.
+- **`FIRST`, `LAST`, `DATE`:** days, such as `2026-10-31`. For `wordpress`, it's any day in the
+  week of the roundup. Without one, it's last week.
+- **`--dry-run`:** makes `process`, `backfill` and `undo` only show what they would do.
+
 ## How it behaves
 
 - Only activities that start after you ran `auth` are handled automatically. For
@@ -474,10 +503,12 @@ find it. To leave that out, set `credit = false` under `[wordpress]`.
   refreshed for 24 hours to catch late ones.
 - Your own text is kept. If you edit or delete the song list on Strava or Garmin,
   it is not touched again there.
-- The whole elapsed time counts, pauses included. A song already playing at the
-  start is included if its length is known.
-- It polls rather than using Strava webhooks, which would need a public web
-  address. That is one Strava request every five minutes.
+- An activity without songs gets its title and posts 3 hours after it ends, in case songs
+  arrive late. If yours never do, set `songs_wait_minutes` under `[service]` to less.
+- Songs during pauses count too. A song already playing at the start is included if its length
+  is known, which Last.fm and Libre.fm don't say.
+- It asks Strava for new activities every five minutes, so your server doesn't need to be
+  reachable from the internet.
 
 ## If something stops working
 
@@ -486,9 +517,11 @@ find it. To leave that out, set `credit = false` under `[wordpress]`.
   before that, set `api_base` under `[strava]`, or `STRAVA_API_BASE`, to the address in
   [Strava's changelog](https://developers.strava.com/docs/changelog/).
 - **Garmin login errors:** run `garmin-auth` again.
-- **Other Garmin errors:** Garmin has probably changed something. Look for a newer
-  [garminconnect](https://github.com/cyberjunky/python-garminconnect/releases) and
-  update the version in `requirements-garmin.txt`.
+- **Threads login errors:** run `threads-auth` again.
+- **Other Garmin errors:** Garmin has probably changed something. Update to the newest version
+  of this program. If that doesn't help, please
+  [open an issue](https://github.com/DanGarion/activity-soundtrack/issues).
+- **Anything else:** look in the logs, and try `process --dry-run`.
 
 ## Install on Debian without Docker
 
@@ -526,6 +559,19 @@ This deletes the config and logins too:
     rm -rf /etc/systemd/system/activity-soundtrack.service /usr/local/bin/activity-soundtrack \
           /etc/activity-soundtrack /var/lib/activity-soundtrack /opt/activity-soundtrack
     userdel activity-soundtrack
+
+## Update from strava-soundtrack
+
+The program and its image have a new name since version 1.6. The old image gets no more
+updates. Your settings, logins and data stay as they are.
+
+- **Docker:** stop and remove the old container, for example with `docker rm -f
+  strava-soundtrack`. Then replace your stack's compose file with the new
+  [compose.yaml](compose.yaml), keep your variables, and deploy.
+- **Debian without Docker:** in your clone, `git pull` and `./install.sh`. It moves
+  everything to the new name.
+
+In your own scripts, change `strava-soundtrack` to `activity-soundtrack`.
 
 ## Development
 
