@@ -201,8 +201,11 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
 
 - **A race, or a personal record over 5K or more,** gets a title about that instead:
   `Running: River Trail, Hilly 10K Race`.
-- **Without music,** after waiting 3 hours for songs to arrive, it's named after a
+- **Without music,** after waiting 3 hours for songs to arrive (`songs_wait_minutes` under
+  `[service]`), it's named after a
   segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
+- **If you weren't alone,** and no song is used, the title says so: `Running: Friday Group Run (3.2 mi)`.
+  Only on Strava, as that is who knows.
 - **If nothing stands out,** the title stays. Set `without_songs = true` to have one with the
   day instead, such as `Running: Friday Run (3.2 mi)`.
 
@@ -267,7 +270,7 @@ distance and songs are posted, and only if everyone can see them on Strava. To p
 yourself, add its ID and `--post` to the command above.
 
 To post activities without songs too, set `without_songs = true`. They are posted 3 hours after
-the end, in case songs arrive late.
+the end, in case songs arrive late. To change that, set `songs_wait_minutes` under `[service]`.
 
 A post isn't changed or deleted afterwards, not even by `undo`. For only the first post,
 without the list, set `full_list = false`. To help others find this program, set
@@ -310,7 +313,7 @@ an hour after it ends, set `posts = "each"`.
 
 Activities without songs count in the totals of a roundup, but aren't listed below them. To
 list them too, set `without_songs = true`. With `posts = "each"`, this adds a post about them,
-3 hours after they end in case songs arrive late.
+3 hours after they end in case songs arrive late (`songs_wait_minutes` under `[service]`).
 
 Posts are saved as drafts for you to read and publish. To publish them right away, set
 `status = "publish"`. The service writes a post once and doesn't change it afterwards, so you can edit or delete

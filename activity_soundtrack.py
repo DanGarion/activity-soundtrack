@@ -109,6 +109,7 @@ DEFAULTS = {
     "service": {
         "poll_minutes": 5,
         "settle_minutes": 10,
+        "songs_wait_minutes": 180,
         "recheck_minutes": 30,
         "recheck_hours": 24,
         "lookback_days": 7,
@@ -911,8 +912,6 @@ RACE_DISTANCES = (
     ("Half Marathon", 21000, 21700),
     ("Marathon", 42000, 43300),
 )
-# How long to wait for songs to arrive before making a title without one.
-TITLE_WAIT = 3 * 3600
 # Segments named after these make poor titles.
 DULL_PLACE = re.compile(r"\b(parking|lot|road|rd|driveway|intersection|segment|test)\b|\d$", re.I)
 # Words in a song title that make it a good name for a workout, best ones first.
@@ -1113,6 +1112,12 @@ def day_title(sport, day, kind, metres, units):
     return DEFAULT_STYLE.format(sport=sport, song=name, distance=distance_text(metres, units))
 
 
+def group_kind(activity):
+    """'Group Run' if Strava says that others took part, else None."""
+    words = sport_words(activity)
+    return f"Group {words[-1]}" if words and (activity.get("athlete_count") or 1) > 1 else None
+
+
 def place_name(activity, avoid=()):
     """A segment's name, as the place: one with a personal record if possible, else the longest."""
     efforts = [e for e in activity.get("segment_efforts") or [] if not e.get("hidden")]
@@ -1213,6 +1218,7 @@ def facts_title(activity, units, avoid=()):
         return None
 
     traits.append(race or distance_text(metres, units))
+    kind = kind or group_kind(activity)
     if kind:
         traits.append(kind)
     title = " ".join(traits)
@@ -1238,6 +1244,8 @@ def make_title(activity, units, songs, used=(), fastest=None, prefer=(), avoid=(
         return None, None
     song = pick_song(songs, activity["id"], used, fastest, prefer, avoid)
     name = song or place_name(activity, avoid)
+    if name and not song and group_kind(activity):
+        name += f" {group_kind(activity)}"
     if name:
         return f"{name} ({distance_text(metres, units)})", song
     return facts_title(activity, units, avoid), None
@@ -1253,9 +1261,10 @@ def title_for(config, details, songs, used, fastest=None):
     )
     if song:
         return song_title(titles, sport, song, details["distance"]), song
-    if not title and titles["without_songs"] and (details.get("distance") or 0) >= 100:
+    group = group_kind(details)
+    if not title and (group or titles["without_songs"]) and (details.get("distance") or 0) >= 100:
         day = datetime.fromisoformat(details["start_date_local"])
-        kind = sport_words(details)[-1]
+        kind = group or sport_words(details)[-1]
         return day_title(sport, day, kind, details["distance"], titles["units"]), None
     return title and f"{sport}: {title}", None
 
@@ -2335,6 +2344,7 @@ def check(config, state, now=None):
 def poll(config, state, now=None):
     now = now or time.time()
     svc = config["service"]
+    songs_wait = svc["songs_wait_minutes"] * 60  # before deciding that there are none
     strava = Strava(config, state)
     garmin = Garmin(state.path.parent) if config["garmin"]["enabled"] else None
     if state.data["since"] is None:
@@ -2400,7 +2410,7 @@ def poll(config, state, now=None):
             if (
                 config["titles"]["enabled"]
                 and not entry.get("titled")
-                and (songs or now >= end + TITLE_WAIT or last_check)
+                and (songs or now >= end + songs_wait or last_check)
             ):
                 title, song = new_title(config, strava, activity, songs, state, fastest)
                 if title:
@@ -2439,7 +2449,7 @@ def poll(config, state, now=None):
             if not songs:  # give them time to arrive, as a post isn't changed afterwards
                 if not config[outlet.lower()]["without_songs"]:
                     continue
-                delay = max(delay, TITLE_WAIT)
+                delay = max(delay, songs_wait)
             if now < end + delay and not last_check:
                 continue
             try:

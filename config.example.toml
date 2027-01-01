@@ -53,6 +53,9 @@ units = "km"
 # poll_minutes = 5
 # How long to wait after an activity ends before adding songs.
 # settle_minutes = 10
+# How long to wait for the first song before making a title or a post without songs. If your
+# songs always arrive right away, 30 is plenty.
+# songs_wait_minutes = 180
 # Listens can arrive late, so the list is refreshed this often, for this long.
 # recheck_minutes = 30
 # recheck_hours = 24
