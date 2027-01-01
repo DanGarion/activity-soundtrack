@@ -40,6 +40,9 @@ units = "km"
 
 # How titles with a song look. {song} is needed; {sport} and {distance} are optional.
 # style = "{sport}: {song} ({distance})"
+# Also give activities without songs a title, such as "Running: Friday Run (5.1 km)", if nothing
+# else about them stands out.
+# without_songs = false
 # Songs with these words are preferred, and names with these words are never used.
 # Words or phrases, in any case. Example: ["run", "good morning"]
 # prefer = []
@@ -81,6 +84,8 @@ units = "km"
 # delay_minutes = 60
 # Add the whole song list in replies to the post.
 # full_list = true
+# Also post activities without songs.
+# without_songs = false
 # End the replies with a link to this program.
 # credit = false
 
@@ -93,6 +98,8 @@ units = "km"
 # app_password = ""
 # "weekly" for a roundup every Monday, or "each" for a post about each activity with songs.
 # posts = "weekly"
+# Also write about activities without songs. They always count in the totals of a roundup.
+# without_songs = false
 # "draft" to read them first, or "publish".
 # status = "draft"
 # Missing tags are added. Missing categories are left out, unless the user may add them.

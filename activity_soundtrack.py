@@ -102,6 +102,7 @@ DEFAULTS = {
         "enabled": False,
         "units": "km",
         "style": DEFAULT_STYLE,
+        "without_songs": False,
         "prefer": [],
         "avoid": [],
     },
@@ -125,6 +126,7 @@ DEFAULTS = {
         "app_password": "",
         "delay_minutes": 60,
         "full_list": True,
+        "without_songs": False,
         "credit": False,
     },
     "wordpress": {
@@ -132,6 +134,7 @@ DEFAULTS = {
         "username": "",
         "app_password": "",
         "posts": "weekly",
+        "without_songs": False,
         "status": "draft",
         "categories": [],
         "tags": [],
@@ -1101,6 +1104,15 @@ def song_title(titles, sport, song, metres):
     return one_line(titles["style"].format(sport=sport, song=song, distance=distance))
 
 
+def day_title(sport, day, kind, metres, units):
+    """A title for when there is no song: 'Running: Friday Run (5.1 km)'.
+
+    Not in the style from the config, as that can have a 🎵 in it.
+    """
+    name = f"{day:%A} {kind or ''}".strip()
+    return DEFAULT_STYLE.format(sport=sport, song=name, distance=distance_text(metres, units))
+
+
 def place_name(activity, avoid=()):
     """A segment's name, as the place: one with a personal record if possible, else the longest."""
     efforts = [e for e in activity.get("segment_efforts") or [] if not e.get("hidden")]
@@ -1132,6 +1144,9 @@ def garmin_title(match, titles, song):
     sports |= {s.split()[-1] for s in sports}
     if name not in {f"{p} {s}".strip() for p in ("", place, place.split(",")[0]) for s in sports}:
         return None
+    if not song:
+        kind = as_strava(match)["sport_type"]
+        return day_title(sport, local_day(match), kind, metres, titles["units"])
     return song_title(titles, sport, song, metres)
 
 
@@ -1238,6 +1253,10 @@ def title_for(config, details, songs, used, fastest=None):
     )
     if song:
         return song_title(titles, sport, song, details["distance"]), song
+    if not title and titles["without_songs"] and (details.get("distance") or 0) >= 100:
+        day = datetime.fromisoformat(details["start_date_local"])
+        kind = sport_words(details)[-1]
+        return day_title(sport, day, kind, details["distance"], titles["units"]), None
     return title and f"{sport}: {title}", None
 
 
@@ -1340,7 +1359,8 @@ def compose_posts(config, match, description, songs, streams):
         summary += f" in {clock(seconds)}"
         if config["format"]["pace"]:
             summary += f" ({speed_text(activity, metres / seconds, units)})"
-    summary += f" with {len(songs)} song{'s' if len(songs) > 1 else ''}"
+    if songs:
+        summary += f" with {len(songs)} song{'s' if len(songs) > 1 else ''}"
     counts = {}
     for song in songs:
         counts[song.artist] = counts.get(song.artist, 0) + 1
@@ -1354,8 +1374,8 @@ def compose_posts(config, match, description, songs, streams):
             return f" by {', '.join(names)} and more."
         return f" by {', '.join(names[:-1])} and {names[-1]}." if names[1:] else f" by {names[0]}."
 
-    about = ""
-    if config["bluesky"]["full_list"]:
+    about, full_list = "", songs and config["bluesky"]["full_list"]
+    if full_list:
         about = f"The songs I listened to on my {activity['sport_type'].lower()} are in the replies"
         about += ", with my pace for each." if any(paces) else "."
         if marks:
@@ -1366,7 +1386,7 @@ def compose_posts(config, match, description, songs, streams):
             break
     posts = [shorten(text, POST_LENGTH)]
 
-    if config["bluesky"]["full_list"]:
+    if full_list:
         notes = [
             (f" ({pace})" if pace else "") + (f" {marks[i]}" if i in marks else "")
             for i, pace in enumerate(paces)
@@ -1392,7 +1412,7 @@ def posts_for(config, garmin, activity, songs):
         raise NoGarminMatch
     if not as_strava(match)["sport_type"] or (match.get("distance") or 0) < 100:
         return match, []
-    streams = garmin.streams(match) if config["format"]["pace"] else {}
+    streams = garmin.streams(match) if config["format"]["pace"] and songs else {}
     description = garmin.description(match["activityId"])
     return match, compose_posts(config, match, description, songs, streams)
 
@@ -1789,12 +1809,15 @@ def compose_article(config, garmin, match, songs):
     about = [about + (f" ({pace})" if pace else "")] if about else []
     artists = list(dict.fromkeys(song.artist for song in songs))
     names = ", ".join(artists[:3]) + (" and more" if len(artists) > 3 else "")
-    about.append(f"{len(songs)} song{'s' if len(songs) > 1 else ''} by {names}")
-    excerpt = ", with ".join(about) + "."
+    if songs:
+        about.append(f"{len(songs)} song{'s' if len(songs) > 1 else ''} by {names}")
+    excerpt = ", with ".join(about or [title]) + "."
     if places:
         excerpt += f" Where: {' and '.join(places)}."
-    parts = [("excerpt", excerpt), *parts, ("heading", "The songs I listened to")]
-    parts += [("songs", song_items(config, match, songs, streams)[0])]
+    parts = [("excerpt", excerpt), *parts]
+    if songs:
+        parts += [("heading", "The songs I listened to")]
+        parts += [("songs", song_items(config, match, songs, streams)[0])]
     parts += sources([(where, places)], {})
     return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
 
@@ -1892,7 +1915,7 @@ def compose_week(config, garmin, monday, days, before, known_bands):
         parts += [("heading", "Highlights"), ("lines", best)]
 
     for match, songs in days:
-        if songs:
+        if songs or config["wordpress"]["without_songs"]:
             distance = match.get("distance") if sport_of(match) in GROUPS else 0
             where = places[match["activityId"]][0]
             text = f"{local_day(match):%A}: {garmin_sport(match)} {where}".strip()
@@ -1901,7 +1924,8 @@ def compose_week(config, garmin, monday, days, before, known_bands):
             pace = rows.get("Average pace") or rows.get("Average speed")
             if "Time" in rows:
                 parts.append(("lines", [("", rows["Time"] + (f" ({pace})" if pace else ""))]))
-            parts.append(("songs", listed[match["activityId"]][0]))
+            if songs:
+                parts.append(("songs", listed[match["activityId"]][0]))
     parts += sources(places.values(), bands)
     return title, f"my-week-{monday}", parts + [("credit",)] * config["wordpress"]["credit"]
 
@@ -2263,12 +2287,19 @@ def sync_garmin(config, garmin, activity, entry, block):
     )
 
 
+def wants_garmin_title(config, entry):
+    """Whether Strava has a new title and Garmin should still get one."""
+    titles = config["titles"]
+    plain = titles["without_songs"] and entry.get("plain_title")
+    titled = entry.get("garmin", {}).get("titled")
+    return titles["enabled"] and not titled and bool(entry.get("title_song") or plain)
+
+
 def title_garmin(config, garmin, activity, entry):
     """Give the Garmin activity a title from the same song, once. The title if changed."""
-    record = entry.setdefault("garmin", {})
-    song = entry.get("title_song")
-    if not config["titles"]["enabled"] or not song or record.get("titled"):
+    if not wants_garmin_title(config, entry):
         return None
+    record, song = entry.setdefault("garmin", {}), entry.get("title_song")
     match = garmin.find(activity_window(activity)[0])
     if not match:
         raise NoGarminMatch
@@ -2377,6 +2408,7 @@ def poll(config, state, now=None):
                     log.info("%s on Strava: renamed to '%s'", name, title)
                 entry["titled"] = True  # only once, so your own changes stay
                 entry["title_song"] = song
+                entry["plain_title"] = bool(title and not song)
                 state.save()
         except (RateLimited, AuthError):
             raise
@@ -2385,11 +2417,12 @@ def poll(config, state, now=None):
             results["Adding songs"] = e
             continue
         results.setdefault("Adding songs", None)
-        if block and garmin:
+        if garmin and (block or wants_garmin_title(config, entry)):
             try:
-                record = entry.setdefault("garmin", {})
-                block = garmin_block(config, garmin, activity, songs, record)
-                sync_garmin(config, garmin, activity, entry, block)
+                if block:
+                    record = entry.setdefault("garmin", {})
+                    block = garmin_block(config, garmin, activity, songs, record)
+                    sync_garmin(config, garmin, activity, entry, block)
                 title_garmin(config, garmin, activity, entry)
                 results.setdefault("Garmin", None)
             except ApiError as e:
@@ -2401,8 +2434,12 @@ def poll(config, state, now=None):
                 if isinstance(e, (AuthError, RateLimited)):
                     garmin = None  # no point trying the others this time
         for outlet, key, since, delay, share in outlets:
-            if not songs or not garmin or entry.get(key) or start < since:
+            if not garmin or entry.get(key) or start < since:
                 continue
+            if not songs:  # give them time to arrive, as a post isn't changed afterwards
+                if not config[outlet.lower()]["without_songs"]:
+                    continue
+                delay = max(delay, TITLE_WAIT)
             if now < end + delay and not last_check:
                 continue
             try:
@@ -2538,6 +2575,8 @@ def cmd_process(config, state_dir, args):
             block, fastest = strava_block(config, strava, activity, songs, entry)
         title, song = new_title(config, strava, activity, songs, state, fastest)
         if title:
+            entry = dict(entry) if args.dry_run else entry
+            entry.update(titled=True, title_song=song, plain_title=not song)
             print(f"New title: {title}\n")
         if args.dry_run:
             print(block or "No songs found.")
@@ -2550,7 +2589,7 @@ def cmd_process(config, state_dir, args):
                 )
                 if match and songs and config["format"]["pace"]:
                     print(garmin_block(config, garmin, activity, songs, {}, match))
-                if match and song:
+                if match and title and wants_garmin_title(config, entry):
                     new = garmin_title(match, config["titles"], song)
                     print(f"Garmin: new title: {new}" if new else "Garmin: keeps its title")
             print("\nDry run: nothing was changed.")
@@ -2559,19 +2598,20 @@ def cmd_process(config, state_dir, args):
             strava.set_name(activity["id"], title)
         if not block:
             print("No songs found.")
-            return
+            if not title:
+                return
         state.data["activities"][key] = entry
-        if title:
-            entry.update(titled=True, title_song=song)
         try:
-            changed = sync_strava(config, strava, activity, entry, block)
-            print("Strava:", "description updated." if changed else "no change made.")
-            if garmin:
+            if block:
+                changed = sync_strava(config, strava, activity, entry, block)
+                print("Strava:", "description updated." if changed else "no change made.")
+            if garmin and block:
                 state.save()
                 record = entry.setdefault("garmin", {})
                 notes = garmin_block(config, garmin, activity, songs, record)
                 changed = sync_garmin(config, garmin, activity, entry, notes)
                 print("Garmin:", "notes updated." if changed else "no change made.")
+            if garmin:
                 renamed = title_garmin(config, garmin, activity, entry)
                 if renamed:
                     print(f"Garmin: renamed to {renamed}")
@@ -2579,13 +2619,20 @@ def cmd_process(config, state_dir, args):
             state.save()
 
 
-def backfill_garmin(config, garmin, activity, songs, song, args):
+def backfill_garmin(config, garmin, activity, songs, new_title, args):
+    """`new_title` is (title on Strava, song it came from)."""
+    title, song = new_title or (None, None)
+    plain = title and not song and config["titles"]["without_songs"]
+    if not songs and not plain:
+        return []
     match = garmin.find(activity_window(activity)[0])
     if not match:
         return ["not on Garmin"]
     id, header, done = match["activityId"], config["format"]["header"], []
-    description = garmin.description(id)
-    if already_listed(description, header, songs):
+    description = garmin.description(id) if songs else None
+    if not songs:
+        pass
+    elif already_listed(description, header, songs):
         done.append("Garmin already has a song list")
     elif args.dry_run:
         done.append("would add them on Garmin")
@@ -2593,7 +2640,7 @@ def backfill_garmin(config, garmin, activity, songs, song, args):
         block = garmin_block(config, garmin, activity, songs, {}, match)
         garmin.set_description(id, merge_description(description, None, block, header))
         done.append("added on Garmin")
-    new = song and garmin_title(match, config["titles"], song)
+    new = (song or plain) and garmin_title(match, config["titles"], song)
     if new and not args.dry_run:
         garmin.set_name(id, new)
         done.append("renamed on Garmin")
@@ -2601,9 +2648,9 @@ def backfill_garmin(config, garmin, activity, songs, song, args):
 
 
 def backfill_strava(config, strava, activity, songs, args, used):
-    """(what was done, song used for a new title)"""
+    """(what was done, (new title, song used for it))"""
     header, id = config["format"]["header"], activity["id"]
-    song, fastest, done = None, None, []
+    title, song, fastest, done = None, None, None, []
     details = strava.activity(id)
     if not songs:
         done.append("no songs")
@@ -2626,7 +2673,7 @@ def backfill_strava(config, strava, activity, songs, args, used):
                 strava.set_name(id, title)
             done.append(f"{'new title would be' if args.dry_run else 'renamed to'} '{title}'")
             used.append((start, song))
-    return done, song
+    return done, (title, song)
 
 
 def undo_strava(config, strava, state, activity, args):
@@ -2775,9 +2822,9 @@ def cmd_backfill(config, state_dir, args):
             return ["no songs"], None
         return backfill_strava(config, strava, activity, songs, args, used)
 
-    def on_garmin(garmin, activity, song):
+    def on_garmin(garmin, activity, new_title):
         songs = activity_songs(config, activity, listens)
-        return backfill_garmin(config, garmin, activity, songs, song, args) if songs else []
+        return backfill_garmin(config, garmin, activity, songs, new_title, args)
 
     one_by_one(config, state_dir, args, activities, on_strava, on_garmin)
 
@@ -2793,6 +2840,17 @@ def cmd_undo(config, state_dir, args):
     )
 
 
+def nothing_to_post(config, section, activity, songs):
+    if not activity:
+        print("No activities found.")
+    elif not songs and not config[section]["without_songs"]:
+        print("No songs found, so there is nothing to post.")
+        print(f"To post activities without songs too, set 'without_songs' in [{section}].")
+    else:
+        return False
+    return True
+
+
 def cmd_bluesky(config, state_dir, args):
     if not config["garmin"]["enabled"]:
         raise ConfigError("Bluesky posts are made from Garmin's data, so turn on Garmin first")
@@ -2802,8 +2860,7 @@ def cmd_bluesky(config, state_dir, args):
         strava = Strava(config, state)
         activity = strava.activity(args.id) if args.id else strava.latest_activity()
         songs = activity_songs(config, activity) if activity else []
-        if not songs:
-            print("No songs found, so there is nothing to post.")
+        if nothing_to_post(config, "bluesky", activity, songs):
             return
         match, posts = posts_for(config, Garmin(state_dir), activity, songs)
         if not posts:
@@ -2850,8 +2907,7 @@ def cmd_wordpress(config, state_dir, args):
         else:
             activity = strava.activity(what) if what else strava.latest_activity()
             songs = activity_songs(config, activity) if activity else []
-            if not songs:
-                print("No songs found, so there is nothing to post.")
+            if nothing_to_post(config, "wordpress", activity, songs):
                 return
             article, public = article_for(config, garmin, activity, songs), is_public(activity)
         print(f"# {article[0]}\n\n{as_text(article[2])}\n")

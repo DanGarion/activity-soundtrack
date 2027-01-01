@@ -203,6 +203,8 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
   `Running: River Trail, Hilly 10K Race`.
 - **Without music,** after waiting 3 hours for songs to arrive, it's named after a
   segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
+- **If nothing stands out,** the title stays. Set `without_songs = true` to have one with the
+  day instead, such as `Running: Friday Run (3.2 mi)`.
 
 To change how they look, set `style` under `[titles]`, such as `"🎵 {sport}: {song} ({distance})"`.
 It can use `{song}`, `{sport}` and `{distance}`, and applies to titles with a song. Set
@@ -214,10 +216,11 @@ doesn't allow it.
 
 With [Garmin Connect notes](#garmin-connect-notes-optional) on, the same song is used
 there too, if the activity still has Garmin's own title, such as "Oslo Running".
-Titles without a song are only for Strava.
+Without a song, Garmin's title stays, unless you set `without_songs = true`: then it always gets
+the one with the day, as race, record and segment names come from Strava.
 
 Each activity is renamed once at most, and only if it still has one of Strava's own
-English titles. If nothing stands out, the title stays. A segment's name can give away
+English titles. A segment's name can give away
 where you were, so leave this off if you hide your maps.
 
 ## Garmin Connect notes (optional)
@@ -263,6 +266,9 @@ The place and the time of day are left out. Only runs, walks, hikes and rides wi
 distance and songs are posted, and only if everyone can see them on Strava. To post one
 yourself, add its ID and `--post` to the command above.
 
+To post activities without songs too, set `without_songs = true`. They are posted 3 hours after
+the end, in case songs arrive late.
+
 A post isn't changed or deleted afterwards, not even by `undo`. For only the first post,
 without the list, set `full_list = false`. To help others find this program, set
 `credit = true`: the last reply then ends with a link to it.
@@ -301,6 +307,10 @@ such as your fastest song, and the songs of each activity:
 Roundups cover Monday to Sunday and are written on Monday at 6:00 in your blog's timezone,
 starting with the week in which you turn this on. For a post about each activity with songs,
 an hour after it ends, set `posts = "each"`.
+
+Activities without songs count in the totals of a roundup, but aren't listed below them. To
+list them too, set `without_songs = true`. With `posts = "each"`, this adds a post about them,
+3 hours after they end in case songs arrive late.
 
 Posts are saved as drafts for you to read and publish. To publish them right away, set
 `status = "publish"`. The service writes a post once and doesn't change it afterwards, so you can edit or delete

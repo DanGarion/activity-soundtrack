@@ -734,6 +734,64 @@ class EndToEnd(unittest.TestCase):
             self.assertNotIn("facets", post)
             self.assertNotIn("Made with", post["text"])
 
+    def test_bluesky_without_songs(self):
+        self.use_bluesky()
+        self.srv.listens = []
+        self.poll(END + 3 * 3600 + 100)
+        self.assertEqual(self.texts(), [])  # off by default
+        self.assertIn("set 'without_songs' in [bluesky]", self.cli("bluesky")[1])
+        self.config["bluesky"]["without_songs"] = True
+        self.config["format"]["pace"] = True
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.assertIn("Ran 5.0 km", self.cli("bluesky")[1])
+        self.poll(END + 3 * 3600 + 2000)
+        self.assertEqual(self.texts(), ["Running (5.0 km)\n\nRan 5.0 km in 1:00:00 (12:00 /km)."])
+        self.srv.listens = [listen(START + 10, "Late")]
+        self.poll(END + 3 * 3600 + 4000)
+        self.assertEqual(len(self.texts()), 1)  # not again
+        self.assertIn("Late", self.description())
+
+    def test_bluesky_waits_for_late_songs(self):
+        self.use_bluesky()
+        self.config["bluesky"]["without_songs"] = True
+        self.srv.listens = []
+        self.poll(END + 3700)
+        self.assertEqual(self.texts(), [])
+        self.srv.listens = [listen(START + 10, "Late")]
+        self.poll(END + 6000)
+        self.assertIn("with 1 song by Artist.", self.texts()[0])
+
+    def test_wordpress_without_songs(self):
+        self.srv.activities.clear()
+        self.use_wordpress("weekly", a=self.run_on(1, "2027-01-12"), b=self.run_on(2, "2027-01-14"))
+        noon = int(datetime(2027, 1, 12, 12, tzinfo=timezone.utc).timestamp())
+        self.srv.listens = [listen(noon + 10, "One")]
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            out = self.cli("wordpress", "2027-01-12")[1]
+            self.assertIn("2 runs, 10.0 km", out)
+            self.assertNotIn("Thursday: Running", out)
+            self.assertIn("set 'without_songs' in [wordpress]", self.cli("wordpress", "2")[1])
+            self.config["wordpress"]["without_songs"] = True
+            out = self.cli("wordpress", "2027-01-12")[1]
+            self.assertIn("## Thursday: Running (5.0 km)\n\n30:00 (6:00 /km)\n\nMade with", out)
+            out = self.cli("wordpress", "2")[1]
+            self.assertIn("Excerpt: 5.0 km in 30:00 (6:00 /km).\n", out)
+            self.assertNotIn("song", out)
+
+    def test_wordpress_each_without_songs(self):
+        self.use_wordpress("each", a=self.garmin_activity(
+            7, START, activityName="Oslo Running", distance=5000, duration=3600.0,
+            activityType={"typeKey": "running"}))
+        self.config["wordpress"]["without_songs"] = True
+        self.srv.listens = []
+        self.poll(START)
+        self.poll(END + 3700)
+        self.assertEqual(self.srv.blog, [])
+        self.poll(END + 3 * 3600 + 100)
+        self.poll(END + 3 * 3600 + 4000)
+        [post] = self.srv.blog
+        self.assertNotIn("songs", post["content"])
+
     def test_bluesky_continues_after_trouble(self):
         self.use_bluesky()
         self.srv.most_posts = 1
@@ -1229,6 +1287,51 @@ class EndToEnd(unittest.TestCase):
         lib.activities[7]["activityName"] = "Oslo Trail Running"
         self.poll(END + 6000)
         self.assertEqual(lib.activities[7]["activityName"], "Oslo Trail Running")
+
+    def test_titles_without_songs(self):
+        lib = self.use_bluesky()
+        self.srv.activities[1].update(distance=5600.0, segment_efforts=[], best_efforts=[])
+        self.srv.listens = []
+        self.config["titles"]["enabled"] = True
+        self.config["titles"]["style"] = "🎵 {sport}: {song} ({distance})"
+        before = self.srv.activities[1]["name"], lib.activities[7]["activityName"]
+
+        def titles():
+            return self.srv.activities[1]["name"], lib.activities[7]["activityName"]
+
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.cli("process", "1")
+            self.assertEqual(titles(), before)  # off by default
+            self.config["titles"]["without_songs"] = True
+            new = "Running: Friday Run (5.6 km)", "Running: Friday Run (5.0 km)"
+            out = self.cli("process", "1", "--dry-run")[1]
+            self.assertIn(f"New title: {new[0]}", out)
+            self.assertIn(f"Garmin: new title: {new[1]}", out)
+            self.assertEqual(titles(), before)
+            self.config["bluesky"]["without_songs"] = True
+            self.poll(END + 3700)
+            self.assertEqual(titles(), before)
+            self.poll(END + 3 * 3600 + 100)
+            self.assertEqual(titles(), new)
+            self.assertEqual(self.texts(), [new[1] + "\n\nRan 5.0 km in 1:00:00."])
+            self.cli("undo", "2027-01-15", "--titles")
+            self.assertEqual([t.endswith(("Run", "Running")) for t in titles()], [True, True])
+            self.cli("process", "1")
+            self.assertEqual(titles()[0], new[0])
+
+    def test_backfill_titles_without_songs(self):
+        lib = self.use_bluesky()
+        self.srv.activities[1].update(distance=5600.0, segment_efforts=[], best_efforts=[])
+        self.srv.listens = []
+        self.config["titles"].update(enabled=True, without_songs=True)
+        state = app.State(self.dir)
+        state.data["since"] = END + 86400
+        state.save()
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            out = self.cli("backfill", "2027-01-15", "--titles")[1]
+        self.assertIn("no songs, renamed to 'Running: Friday Run (5.6 km)', renamed on Garmin", out)
+        self.assertEqual(lib.activities[7]["activityName"], "Running: Friday Run (5.0 km)")
+        self.assertFalse(lib.activities[7].get("description"))
 
     def test_garmin_trouble_does_not_affect_strava(self):
         lib = self.use_garmin(a=self.garmin_activity(7, START))
