@@ -204,8 +204,6 @@ words that suit a workout are preferred, and the same one isn't used twice in a 
 - **Without music,** after waiting 3 hours for songs to arrive (`songs_wait_minutes` under
   `[service]`), it's named after a
   segment you passed: `Trail Running: Oak Ridge (4.6 mi)`.
-- **If you weren't alone,** and no song is used, the title says so: `Running: Friday Group Run (3.2 mi)`.
-  Only on Strava, as that is who knows.
 - **If nothing stands out,** the title stays. Set `without_songs = true` to have one with the
   day instead, such as `Running: Friday Run (3.2 mi)`.
 

@@ -1319,10 +1319,9 @@ class EndToEnd(unittest.TestCase):
             self.cli("process", "1")
             self.assertEqual(titles()[0], new[0])
 
-    def test_shorter_wait_and_group(self):
+    def test_shorter_wait_for_songs(self):
         lib = self.use_bluesky()
-        self.srv.activities[1].update(
-            distance=5600.0, segment_efforts=[], best_efforts=[], athlete_count=3)
+        self.srv.activities[1].update(distance=5600.0, segment_efforts=[], best_efforts=[])
         self.srv.listens = []
         self.config["titles"].update(enabled=True, without_songs=True)
         self.config["bluesky"]["without_songs"] = True
@@ -1330,12 +1329,11 @@ class EndToEnd(unittest.TestCase):
         self.poll(END + 700)
         self.assertEqual(self.srv.activities[1]["name"], "Morning Run")
         self.poll(END + 2600)
-        self.assertEqual(self.srv.activities[1]["name"], "Running: Friday Group Run (5.6 km)")
-        # Strava's data isn't passed on.
+        self.assertEqual(self.srv.activities[1]["name"], "Running: Friday Run (5.6 km)")
         self.assertEqual(lib.activities[7]["activityName"], "Running: Friday Run (5.0 km)")
         self.assertEqual(self.texts(), [])
         self.poll(END + 4500)
-        self.assertNotIn("Group", self.texts()[0])
+        self.assertEqual(len(self.texts()), 1)
 
     def test_backfill_titles_without_songs(self):
         lib = self.use_bluesky()
@@ -1420,8 +1418,6 @@ class Titles(unittest.TestCase):
         self.assertEqual(title("Decode", "Way Away", "Murder on the Run"), ("Way Away (4.0 km)", "Way Away"))
         self.assertEqual(title("Holiday / Boulevard"), ("Holiday (4.0 km)", "Holiday"))
         self.assertEqual(title("Way Away", used={"Way Away"}), ("River Trail (4.0 km)", None))
-        self.assertEqual(title(athlete_count=2), ("River Trail Group Run (4.0 km)", None))
-        self.assertEqual(title("Way Away", athlete_count=2), ("Way Away (4.0 km)", "Way Away"))
         self.assertEqual(title("Way Away", workout_type=1), ("River Trail, Hilly 4.0 km Race, 2 PRs", None))
         self.assertEqual(title("Way Away", distance=5000, best_efforts=[
             {"name": "5K", "distance": 5000, "pr_rank": 1}])[0], "River Trail, Hilly 5K PR")

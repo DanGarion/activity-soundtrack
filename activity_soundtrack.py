@@ -1112,12 +1112,6 @@ def day_title(sport, day, kind, metres, units):
     return DEFAULT_STYLE.format(sport=sport, song=name, distance=distance_text(metres, units))
 
 
-def group_kind(activity):
-    """'Group Run' if Strava says that others took part, else None."""
-    words = sport_words(activity)
-    return f"Group {words[-1]}" if words and (activity.get("athlete_count") or 1) > 1 else None
-
-
 def place_name(activity, avoid=()):
     """A segment's name, as the place: one with a personal record if possible, else the longest."""
     efforts = [e for e in activity.get("segment_efforts") or [] if not e.get("hidden")]
@@ -1218,7 +1212,6 @@ def facts_title(activity, units, avoid=()):
         return None
 
     traits.append(race or distance_text(metres, units))
-    kind = kind or group_kind(activity)
     if kind:
         traits.append(kind)
     title = " ".join(traits)
@@ -1244,8 +1237,6 @@ def make_title(activity, units, songs, used=(), fastest=None, prefer=(), avoid=(
         return None, None
     song = pick_song(songs, activity["id"], used, fastest, prefer, avoid)
     name = song or place_name(activity, avoid)
-    if name and not song and group_kind(activity):
-        name += f" {group_kind(activity)}"
     if name:
         return f"{name} ({distance_text(metres, units)})", song
     return facts_title(activity, units, avoid), None
@@ -1261,10 +1252,9 @@ def title_for(config, details, songs, used, fastest=None):
     )
     if song:
         return song_title(titles, sport, song, details["distance"]), song
-    group = group_kind(details)
-    if not title and (group or titles["without_songs"]) and (details.get("distance") or 0) >= 100:
+    if not title and titles["without_songs"] and (details.get("distance") or 0) >= 100:
         day = datetime.fromisoformat(details["start_date_local"])
-        kind = group or sport_words(details)[-1]
+        kind = sport_words(details)[-1]
         return day_title(sport, day, kind, details["distance"], titles["units"]), None
     return title and f"{sport}: {title}", None
 
