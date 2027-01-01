@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the songs you played (from ListenBrainz, Maloja or teal.fm) to your Strava activity descriptions.
+"""Add the songs you played to your Strava activity descriptions.
 
 Can also add them to the notes of the same activity on Garmin Connect.
 
@@ -12,6 +12,7 @@ import base64
 import collections
 import contextlib
 import fcntl
+import functools
 import getpass
 import hashlib
 import html
@@ -27,6 +28,7 @@ import string
 import sys
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +66,8 @@ DUPLICATE_GAP = 30
 # How long a song can last if its length isn't known.
 MAX_SONG = 600
 LISTENS_PER_PAGE = 100
+# Plex's history also has songs that were skipped after fewer seconds than this.
+SKIPPED = 30
 # Far more than anyone needs; stops a broken server from keeping us here forever.
 MAX_PAGES = 500
 # Strava's API policy doesn't allow keeping its data for longer.
@@ -94,6 +98,29 @@ DEFAULTS = {
         "handle": "",
         "resolver": "https://public.api.bsky.app",
         "plc_directory": "https://plc.directory",
+    },
+    "koito": {
+        "url": "",
+        "api_key": "",
+    },
+    "multiscrobbler": {
+        "url": "",
+        "api_key": "",
+        "sources": [],
+    },
+    "tautulli": {
+        "url": "",
+        "api_key": "",
+        "user": "",
+    },
+    "lastfm": {
+        "username": "",
+        "api_key": "",
+        "api_base": "https://ws.audioscrobbler.com/2.0/",
+    },
+    "librefm": {
+        "username": "",
+        "api_base": "https://libre.fm/2.0/",
     },
     "garmin": {
         "enabled": False,
@@ -131,6 +158,26 @@ DEFAULTS = {
         "without_songs": False,
         "credit": False,
     },
+    "mastodon": {
+        "url": "",
+        "token": "",
+        "visibility": "public",
+        "delay_minutes": 60,
+        "full_list": True,
+        "without_songs": False,
+        "credit": False,
+    },
+    "threads": {
+        "app_id": "",
+        "app_secret": "",
+        "redirect_uri": "https://localhost/",
+        "delay_minutes": 60,
+        "full_list": True,
+        "without_songs": False,
+        "credit": False,
+        "api_base": "https://graph.threads.com",
+        "oauth_url": "https://threads.com/oauth/authorize",
+    },
     "wordpress": {
         "url": "",
         "username": "",
@@ -149,6 +196,7 @@ DEFAULTS = {
     "alerts": {
         "url": "",
         "token": "",
+        "heartbeat_url": "",
     },
 }
 
@@ -228,7 +276,7 @@ def load_config(path):
             if key not in config[section]:
                 raise ConfigError(f"{path}: unknown setting '{key}' in [{section}]")
             want = type(DEFAULTS[section][key])
-            if key == "client_id":
+            if key in ("client_id", "app_id"):
                 value = str(value)
             elif want is int and type(value) is float:
                 pass  # fractional minutes and hours are fine
@@ -256,20 +304,40 @@ def load_config(path):
     if sum(bool(config[section][key]) for section, key, _ in SOURCES) != 1:
         choices = "; ".join(setting(section, key) for section, key, _ in SOURCES)
         raise ConfigError(f"set exactly one source of listens: {choices}")
+    for section, needed in (
+        ("lastfm", ("username", "api_key")),
+        ("tautulli", ("url", "api_key", "user")),
+    ):
+        for key in needed:
+            if config[section][needed[0]] and not config[section][key]:
+                raise ConfigError(f"also set {setting(section, key)}")
+    for section in ("koito", "multiscrobbler", "tautulli"):
+        if config[section]["url"] and not config[section]["url"].startswith(("https://", "http://")):
+            raise ConfigError(f"{setting(section, 'url')} should start with http:// or https://")
     if config["service"]["poll_minutes"] < 1:
         raise ConfigError("poll_minutes must be at least 1")
     if config["titles"]["units"] not in ("km", "mi"):
         raise ConfigError("units must be km or mi")
     if config["titles"]["holidays"] not in ("off", "us"):
         raise ConfigError(f"{setting('titles', 'holidays')} must be off or us")
-    if config["alerts"]["url"] and not config["alerts"]["url"].startswith(("https://", "http://")):
-        raise ConfigError(f"{setting('alerts', 'url')} should start with https://")
-    if bool(config["bluesky"]["handle"]) != bool(config["bluesky"]["app_password"]):
-        raise ConfigError("Bluesky needs both 'handle' and 'app_password' in [bluesky]")
-    if config["bluesky"]["handle"] and not config["garmin"]["enabled"]:
-        raise ConfigError(
-            f"Bluesky posts are made from Garmin's data, so also set {setting('garmin', 'enabled')}"
-        )
+    for key in ("url", "heartbeat_url"):
+        if config["alerts"][key] and not config["alerts"][key].startswith(("https://", "http://")):
+            raise ConfigError(f"{setting('alerts', key)} should start with https://")
+    for network in NETWORKS:
+        section, login = network.section, config[network.section]
+        given = [bool(login[key]) for key in network.login]
+        if any(given) and not all(given):
+            needed = " and ".join(f"'{key}'" for key in network.login)
+            raise ConfigError(f"{network.name} needs both {needed} in [{section}]")
+        if any(given) and not config["garmin"]["enabled"]:
+            raise ConfigError(
+                f"{network.name} posts are made from Garmin's data, "
+                f"so also set {setting('garmin', 'enabled')}"
+            )
+    if config["mastodon"]["url"] and not config["mastodon"]["url"].startswith("https://"):
+        raise ConfigError(f"{setting('mastodon', 'url')} should start with https://")
+    if config["mastodon"]["visibility"] not in ("public", "unlisted", "private"):
+        raise ConfigError(f"{setting('mastodon', 'visibility')} must be public, unlisted or private")
     blog = config["wordpress"]
     if len({bool(blog[key]) for key in ("url", "username", "app_password")}) != 1:
         raise ConfigError("WordPress needs 'url', 'username' and 'app_password' in [wordpress]")
@@ -492,6 +560,7 @@ class Garmin:
     def __init__(self, state_dir):
         self.token_dir = str(Path(state_dir) / "garmin")
         self._api = None
+        self._streams = {}
 
     @staticmethod
     def _library():
@@ -587,7 +656,11 @@ class Garmin:
                 ],
             }
 
-        return self._call(read)
+        # The same ones are used for the notes and for posts in several places.
+        id = match["activityId"]
+        if id not in self._streams:
+            self._streams[id] = self._call(read)
+        return self._streams[id]
 
     def description(self, activity_id):
         return self._call(lambda api: api.get_activity(str(activity_id)).get("description"))
@@ -788,12 +861,191 @@ def parse_teal(play, fallback_time):
     return Listen(at, seconds, ", ".join(artists) or "Unknown artist", title)
 
 
+def fetch_koito(config, since, end):
+    koito = config["koito"]
+    base = koito["url"].rstrip("/") + "/apis/web/v1"
+    headers = {"Authorization": f"Token {koito['api_key']}"} if koito["api_key"] else {}
+    listens, before = [], None
+    for page in range(1, MAX_PAGES + 1):
+        query = {"from": since, "to": end, "limit": LISTENS_PER_PAGE, "page": page}
+        answer = http_json("GET", f"{base}/listens", query=query, headers=headers)
+        if not isinstance(answer, dict) or "items" not in answer:
+            raise ApiError(f"unexpected answer from Koito: {str(answer)[:300]}")
+        for row in answer["items"] or []:
+            track, at = row["track"], utc_timestamp(row["time"])
+            artists = [a["name"] for a in track.get("artists") or []]
+            listens.append(Listen(at, 0, ", ".join(artists) or "Unknown artist", track["title"]))
+            if at < since + CARRY_OVER and (not before or at > before[0]):
+                before = at, len(listens) - 1, track["id"]
+        if not answer.get("has_next_page") or not answer["items"]:
+            break
+    else:
+        raise ApiError(f"gave up on Koito after {MAX_PAGES} pages of listens")
+    if before:  # it may still be playing when the activity starts, which takes its length to know
+        track = http_json("GET", f"{base}/track/{before[2]}", headers=headers)
+        listens[before[1]] = listens[before[1]]._replace(seconds=first_positive(track.get("duration")))
+    return listens
+
+
+def fetch_multiscrobbler(config, since, end):
+    multi = config["multiscrobbler"]
+    base = multi["url"].rstrip("/") + "/api/components"
+    headers = {"Authorization": f"Bearer {multi['api_key']}"} if multi["api_key"] else {}
+
+    def moment(timestamp):
+        return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    components = http_json("GET", base, headers=headers)
+    if not isinstance(components, list):
+        raise ApiError(f"unexpected answer from multi-scrobbler: {str(components)[:300]}")
+    found = {c["name"].casefold(): c["id"] for c in components if c.get("mode") == "source"}
+    for name in multi["sources"]:
+        if name.casefold() not in found:
+            raise ApiError(f"multi-scrobbler has no source named '{name}', or it isn't ready")
+    wanted = {name.casefold() for name in multi["sources"]}
+    listens = []
+    for id in (id for name, id in found.items() if not wanted or name in wanted):
+        for page in range(MAX_PAGES):
+            query = {
+                "playedAt[type]": "between",
+                "playedAt[range][0]": moment(since),
+                "playedAt[range][1]": moment(end),
+                "sort": "playedAt",
+                "order": "asc",
+                "with[0]": "queues",
+                "limit": LISTENS_PER_PAGE,
+                "offset": page * LISTENS_PER_PAGE,
+            }
+            rows = http_json("GET", f"{base}/{id}/plays", query=query, headers=headers)["data"]
+            for row in rows:
+                data = row["play"]["data"]
+                title = (data.get("track") or {}).get("name")
+                # Whether it could be passed on elsewhere doesn't matter, but whether it counts does.
+                if not title or not row.get("playedAt") or row.get("state") in ("discarded", "duped"):
+                    continue
+                artists = [a["name"] for a in data.get("artists") or []]
+                seconds = first_positive(data.get("listenedFor"), data.get("duration"))
+                listens.append(
+                    Listen(
+                        utc_timestamp(row["playedAt"]),
+                        seconds,
+                        ", ".join(artists) or "Unknown artist",
+                        title,
+                    )
+                )
+            if len(rows) < LISTENS_PER_PAGE:
+                break
+        else:
+            raise ApiError(f"gave up on multi-scrobbler after {MAX_PAGES} pages of plays")
+    return listens
+
+
+def fetch_tautulli(config, since, end):
+    """Music played on Plex."""
+    tautulli = config["tautulli"]
+
+    # Like Maloja, it filters by days in its own timezone.
+    def day(timestamp, offset):
+        return f"{datetime.fromtimestamp(timestamp, timezone.utc) + timedelta(days=offset):%Y-%m-%d}"
+
+    listens = []
+    for page in range(MAX_PAGES):
+        query = {
+            "cmd": "get_history",
+            "media_type": "track",
+            "user": tautulli["user"],
+            "after": day(since, -1),
+            "before": day(end, 2),
+            "grouping": 0,
+            "include_activity": 0,
+            "order_column": "date",
+            "order_dir": "asc",
+            "start": page * LISTENS_PER_PAGE,
+            "length": LISTENS_PER_PAGE,
+        }
+        answer = http_json(
+            "GET",
+            tautulli["url"].rstrip("/") + "/api/v2",
+            query=query,
+            headers={"X-Api-Key": tautulli["api_key"]},
+        )["response"]
+        if answer.get("result") != "success":
+            raise ApiError(f"Tautulli reported: {answer.get('message')}")
+        rows = answer["data"]["data"]
+        for row in rows:
+            seconds = first_positive(row.get("play_duration"))
+            if seconds < SKIPPED:
+                continue
+            # The first is the track's own artist, which it only has if it isn't the album's.
+            artist = row.get("original_title") or row.get("grandparent_title") or "Unknown artist"
+            listens.append(Listen(int(row["started"]), seconds, artist, row["title"]))
+        if len(rows) < LISTENS_PER_PAGE:
+            return listens
+    raise ApiError(f"gave up on Tautulli after {MAX_PAGES} pages of history")
+
+
+def fetch_audioscrobbler(name, url, login, since, end):
+    """From Last.fm, or Libre.fm, which copies how that works."""
+
+    def ask(**query):
+        query = {"method": "user.getrecenttracks", "format": "json", "limit": 200, **login, **query}
+        answer = http_json("GET", url, query=query)
+        if answer.get("error"):
+            raise ApiError(f"{name} reported: {answer.get('message')}", int(answer["error"]))
+        rows = (answer.get("recenttracks") or {}).get("track") or []
+        return [rows] if isinstance(rows, dict) else rows
+
+    def text(value):
+        return value.get("#text") if isinstance(value, dict) else value
+
+    listens = []
+    for page in range(1, MAX_PAGES + 1):
+        try:
+            rows = ask(**{"from": since - 1, "to": end, "page": page})
+        except ApiError as e:
+            if name != "Libre.fm" or e.status != 7:
+                raise
+            # It says the same if there are no listens then, or no such user.
+            if page == 1:
+                ask()
+            return listens
+        for row in rows:
+            at = (row.get("date") or {}).get("uts")  # not there while it is still playing
+            if at:
+                artist = text(row["artist"]) or "Unknown artist"
+                listens.append(Listen(int(at), 0, artist, text(row["name"])))
+        if len(rows) < 200:
+            return listens
+    raise ApiError(f"gave up on {name} after {MAX_PAGES} pages of listens")
+
+
+def fetch_lastfm(config, since, end):
+    lastfm = config["lastfm"]
+    login = {"user": lastfm["username"], "api_key": lastfm["api_key"]}
+    return fetch_audioscrobbler("Last.fm", lastfm["api_base"], login, since, end)
+
+
+def fetch_librefm(config, since, end):
+    librefm = config["librefm"]
+    return fetch_audioscrobbler(
+        "Libre.fm", librefm["api_base"], {"user": librefm["username"]}, since, end
+    )
+
+
 # (config section, the setting that turns it on, how to fetch from it)
 SOURCES = (
     ("listenbrainz", "username", fetch_listenbrainz),
     ("maloja", "url", fetch_maloja),
+    ("koito", "url", fetch_koito),
+    ("multiscrobbler", "url", fetch_multiscrobbler),
+    ("tautulli", "url", fetch_tautulli),
     ("tealfm", "handle", fetch_tealfm),
+    ("lastfm", "username", fetch_lastfm),
+    ("librefm", "username", fetch_librefm),
 )
+# Last.fm's terms ask for this wherever its data is shown.
+LASTFM_LINK = "https://www.last.fm"
+LASTFM_CREDIT = f"Powered by AudioScrobbler and Last.fm: {LASTFM_LINK}"
 
 
 def songs_during(listens, start, end):
@@ -832,6 +1084,8 @@ def build_block(config, songs, notes=()):
     ]
     if len(songs) > limit:
         lines.append(f"…and {len(songs) - limit} more")
+    if config["lastfm"]["username"]:
+        lines.append(LASTFM_CREDIT)
     return "\n".join(lines)
 
 
@@ -892,6 +1146,8 @@ def remove_block(config, description):
         count += 1
     after = lines[count:]
     if after and re.fullmatch(r"…and \d+ more\s*", after[0]):
+        after = after[1:]
+    if after and after[0].strip() == LASTFM_CREDIT:
         after = after[1:]
     leftover = itertools.takewhile(str.strip, after)
     if first.strip() or not count or any(line.fullmatch(text) for text in leftover):
@@ -1364,9 +1620,8 @@ def new_title(config, strava, activity, songs, state, fastest=None):
     return title_for(config, details, songs, used, fastest)
 
 
-# --- Bluesky -----------------------------------------------------------------
+# --- posts on social networks ------------------------------------------------
 
-POST_LENGTH = 300
 POST_DELAY = 3600
 ROUNDUP_TIME = clock_time(6)
 # Public servers for looking things up in OpenStreetMap; the second is for when the first is busy.
@@ -1387,8 +1642,18 @@ CREDIT = f"Made with Activity Soundtrack: {CREDIT_LINK}"
 VERBS = {"Run": "Ran", "Walk": "Walked", "Hike": "Hiked", "Ride": "Rode"}
 
 
-def shorten(text, longest):
-    return text if len(text) <= longest else text[: longest - 1].rstrip() + "…"
+def shorten(text, longest, measure=len):
+    if measure(text) <= longest:
+        return text
+    cut = text[: longest - 1]
+    while measure(cut.rstrip() + "…") > longest:
+        cut = cut[:-1]
+    return cut.rstrip() + "…"
+
+
+def without_mentions(text):
+    """The text, so that an artist or title like '@name' doesn't notify someone."""
+    return re.sub(r"@(?=\w)", "@\u200b", text)
 
 
 def clock(seconds):
@@ -1406,18 +1671,26 @@ def public_title(config, match, description):
     return f"{sport} ({distance_text(metres, config['titles']['units'])})" if metres else sport
 
 
-def compose_posts(config, match, description, songs, streams):
+def compose_posts(config, match, description, songs, streams, network=None):
     """The posts for a Garmin activity: one about it, then the song list as replies.
 
     Everything is from Garmin and the songs, as Strava doesn't allow passing its data on.
     The place and the time of day are left out on purpose.
     """
+    network = network or Bluesky
+    settings, longest, measure = config[network.section], network.longest(config), network.measure
     units, activity = config["titles"]["units"], as_strava(match)
     metres, seconds = match["distance"], match.get("duration")
     distance = distance_text(metres, units)
     paces, marks = rate_songs(activity, units, songs, streams, 0)
 
     title = public_title(config, match, description)
+    if network.mentions:
+        title = without_mentions(title)
+        songs = [
+            s._replace(artist=without_mentions(s.artist), title=without_mentions(s.title))
+            for s in songs
+        ]
     summary = f"{VERBS[activity['sport_type']]} {distance}"
     if seconds:
         summary += f" in {clock(seconds)}"
@@ -1438,7 +1711,7 @@ def compose_posts(config, match, description, songs, streams):
             return f" by {', '.join(names)} and more."
         return f" by {', '.join(names[:-1])} and {names[-1]}." if names[1:] else f" by {names[0]}."
 
-    about, full_list = "", songs and config["bluesky"]["full_list"]
+    about, full_list = "", songs and settings["full_list"]
     if full_list:
         about = f"The songs I listened to on my {activity['sport_type'].lower()} are in the replies"
         about += ", with my pace for each." if any(paces) else "."
@@ -1446,9 +1719,9 @@ def compose_posts(config, match, description, songs, streams):
             about += " 🥇🥈🥉 are the fastest" + (" and 🐢 is the slowest." if len(marks) > 3 else ".")
     for most in (4, 3, 2, 1, 0):  # as many artists as fit
         text = "\n\n".join(p for p in (title, summary + credits(most), about) if p)
-        if len(text) <= POST_LENGTH:
+        if measure(text) <= longest:
             break
-    posts = [shorten(text, POST_LENGTH)]
+    posts = [shorten(text, longest, measure)]
 
     if full_list:
         notes = [
@@ -1456,20 +1729,23 @@ def compose_posts(config, match, description, songs, streams):
             for i, pace in enumerate(paces)
         ]
         for text in build_block(config, songs, notes).split("\n"):
-            text = shorten(text, POST_LENGTH)
-            if len(posts) > 1 and len(posts[-1]) + 1 + len(text) <= POST_LENGTH:
+            text = shorten(text, longest, measure)
+            if len(posts) > 1 and measure(f"{posts[-1]}\n{text}") <= longest:
                 posts[-1] += "\n" + text
             else:
                 posts.append(text)
-    if config["bluesky"]["credit"]:  # at the end of the replies, never in the first post
-        if len(posts) > 1 and len(posts[-1]) + 2 + len(CREDIT) <= POST_LENGTH:
-            posts[-1] += "\n\n" + CREDIT
+    credits = [LASTFM_CREDIT] if songs and not full_list and config["lastfm"]["username"] else []
+    # At the end of the replies, never in the first post.
+    credits += [network.credit] if settings["credit"] else []
+    for text in credits:
+        if len(posts) > 1 and measure(f"{posts[-1]}\n\n{text}") <= longest:
+            posts[-1] += "\n\n" + text
         else:
-            posts.append(CREDIT)
+            posts.append(text)
     return posts
 
 
-def posts_for(config, garmin, activity, songs):
+def posts_for(network, config, garmin, activity, songs):
     """(the Garmin activity, posts). No posts for sports without a distance."""
     match = garmin.find(activity_window(activity)[0])
     if not match:
@@ -1478,7 +1754,7 @@ def posts_for(config, garmin, activity, songs):
         return match, []
     streams = garmin.streams(match) if config["format"]["pace"] and songs else {}
     description = garmin.description(match["activityId"])
-    return match, compose_posts(config, match, description, songs, streams)
+    return match, compose_posts(config, match, description, songs, streams, network)
 
 
 def make_tid(microseconds):
@@ -1491,7 +1767,17 @@ def make_tid(microseconds):
 
 
 class Bluesky:
-    def __init__(self, config):
+    name, section, login = "Bluesky", "bluesky", ("handle", "app_password")
+    key = "shared"  # in the entry of an activity, once it was posted
+    credit = CREDIT
+    mentions = False  # only if marked as such
+    measure = len
+
+    @staticmethod
+    def longest(config):
+        return 300
+
+    def __init__(self, config, state):
         self.did, self.server = locate_account(
             {**config["tealfm"], "handle": config["bluesky"]["handle"]}
         )
@@ -1542,16 +1828,16 @@ class Bluesky:
                 "createdAt": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                 .replace("+00:00", "Z"),
             }
-            if text.endswith(CREDIT):  # links only work if marked, by position in bytes
-                end = len(text.encode())
-                record["facets"] = [
-                    {
-                        "index": {"byteStart": end - len(CREDIT_LINK), "byteEnd": end},
-                        "features": [
-                            {"$type": "app.bsky.richtext.facet#link", "uri": f"https://{CREDIT_LINK}"}
-                        ],
-                    }
-                ]
+            for credit, link in ((CREDIT, CREDIT_LINK), (LASTFM_CREDIT, LASTFM_LINK)):
+                if credit in text:  # links only work if marked, by position in bytes
+                    end = len(text[: text.rindex(credit) + len(credit)].encode())
+                    uri = f"https://{link.removeprefix('https://')}"
+                    record.setdefault("facets", []).append(
+                        {
+                            "index": {"byteStart": end - len(link), "byteEnd": end},
+                            "features": [{"$type": "app.bsky.richtext.facet#link", "uri": uri}],
+                        }
+                    )
             if root:
                 record["reply"] = {"root": root, "parent": parent}
             result = self._existing(key)
@@ -1567,18 +1853,227 @@ class Bluesky:
         return added
 
 
+class Network:
+    """A network that picks the ids of posts itself, so what was posted is kept in the state."""
+
+    credit = f"Made with Activity Soundtrack: https://{CREDIT_LINK}"
+    mentions = True
+
+    def __init__(self, config, state):
+        self.config, self.state = config[self.section], state
+
+    def post(self, record, key, text, parent):
+        """Post it, as a reply if there is a parent, and return its id."""
+        raise NotImplementedError
+
+    def share(self, match, posts):
+        """Post them as a thread. False if that was done before.
+
+        If something goes wrong halfway, the next time continues the same thread.
+        """
+        known = self.state.data.setdefault("posted", {}).setdefault(self.section, {})
+        key = str(match["activityId"])
+        record = known.get(key)
+        if record is True:
+            return False
+        if not record or not (record["ids"] or "container" in record):
+            record = known[key] = {"texts": posts, "ids": []}
+        ids, texts = record["ids"], record["texts"]
+        while len(ids) < len(texts):
+            n = len(ids)
+            ids.append(self.post(record, f"{key} {n}", texts[n], ids[-1] if ids else None))
+            self.state.save()
+        known[key] = True
+        self.state.save()
+        return True
+
+
+class Mastodon(Network):
+    name, section, login, key = "Mastodon", "mastodon", ("url", "token"), "tooted"
+    measure = len  # links and emoji count for less, which only leaves some room
+
+    @staticmethod
+    def longest(config):
+        """Each server has its own limit."""
+        url = config["mastodon"]["url"].rstrip("/")
+        if not url:
+            return 500
+        try:
+            about = http_json("GET", url + "/api/v2/instance")
+        except ApiError as e:
+            if e.status != 404:
+                raise
+            about = {}
+        statuses = (about.get("configuration") or {}).get("statuses") or {}
+        return max(int(first_positive(statuses.get("max_characters"))) or 500, 200)
+
+    def post(self, record, key, text, parent):
+        visibility = self.config["visibility"]
+        form = {"status": text, "visibility": visibility}
+        if parent:
+            form["in_reply_to_id"] = parent
+            if visibility == "public":  # only the first post belongs in public timelines
+                form["visibility"] = "unlisted"
+        headers = {
+            "Authorization": f"Bearer {self.config['token']}",
+            # If the answer got lost, trying again gives the same post instead of a second one.
+            "Idempotency-Key": hashlib.sha256(f"activity-soundtrack {key}".encode()).hexdigest(),
+        }
+        url = self.config["url"].rstrip("/") + "/api/v1/statuses"
+        try:
+            return http_json("POST", url, form=form, headers=headers)["id"]
+        except ApiError as e:
+            if e.status in (401, 403):
+                raise AuthError(f"Mastodon didn't accept the access token ({e})") from e
+            raise
+
+
+class Threads(Network):
+    name, section, login, key = "Threads", "threads", ("app_id", "app_secret"), "threaded"
+    SCOPES = "threads_basic,threads_content_publish,threads_manage_replies"
+    RENEW_AFTER = 7 * 86400  # a login lasts 60 days, from when it was last renewed
+
+    @staticmethod
+    def longest(config):
+        return 500
+
+    @staticmethod
+    def measure(text):
+        """Threads counts emoji as their number of bytes."""
+        kinds = ("So", "Sk", "Mn", "Me", "Cf")
+        return sum(len(c.encode()) if unicodedata.category(c) in kinds else 1 for c in text)
+
+    def _call(self, method, path, login=None, **kwargs):
+        login = login or self.state.data.get("threads_login")
+        if not login:
+            raise AuthError("not connected to Threads yet; run 'activity-soundtrack threads-auth'")
+        try:
+            return http_json(
+                method,
+                self.config["api_base"] + path,
+                headers={"Authorization": f"Bearer {login['token']}"},
+                **kwargs,
+            )
+        except ApiError as e:
+            if e.status == 401 or re.search(r'"code":\s*190\b', str(e)):
+                raise AuthError(
+                    "Threads no longer accepts the saved login; "
+                    f"run 'activity-soundtrack threads-auth' again ({e})"
+                ) from e
+            raise
+
+    def _save_login(self, answer, **more):
+        now = int(time.time())
+        self.state.data["threads_login"] = {
+            **(self.state.data.get("threads_login") or {}),
+            "token": answer["access_token"],
+            "renewed": now,
+            "expires": now + int(answer["expires_in"]),
+            **more,
+        }
+        self.state.save()
+
+    def sign_in(self, code):
+        """Trade the code for a login that lasts. The name of the account."""
+        base = self.config["api_base"]
+        answer = http_json(
+            "POST",
+            base + "/oauth/access_token",
+            form={
+                "client_id": self.config["app_id"],
+                "client_secret": self.config["app_secret"],
+                "grant_type": "authorization_code",
+                "redirect_uri": self.config["redirect_uri"],
+                "code": code,
+            },
+        )
+        query = {
+            "grant_type": "th_exchange_token",
+            "client_secret": self.config["app_secret"],
+            "access_token": answer["access_token"],
+        }
+        answer = http_json("GET", base + "/access_token", query=query)
+        login = {"token": answer["access_token"]}
+        me = self._call("GET", "/v1.0/me", login, query={"fields": "id,username"})
+        self._save_login(answer, user=str(me["id"]))
+        return me.get("username")
+
+    def renew(self, now):
+        """Renew the login once a week. True if it did, or None if there's nothing to do."""
+        login = self.state.data.get("threads_login")
+        if not login:
+            raise AuthError("not connected to Threads yet; run 'activity-soundtrack threads-auth'")
+        if now < max(login["renewed"] + self.RENEW_AFTER, login.get("next_try", 0)):
+            return None
+        login["next_try"] = int(now) + 6 * 3600
+        self.state.save()
+        query = {"grant_type": "th_refresh_token", "access_token": login["token"]}
+        self._save_login(self._call("GET", "/refresh_access_token", query=query), next_try=0)
+        return True
+
+    def _status(self, container):
+        answer = self._call("GET", f"/v1.0/{container}", query={"fields": "status,error_message"})
+        return answer.get("status"), answer.get("error_message")
+
+    def post(self, record, key, text, parent):
+        """In two steps, as Threads wants. Repeating the second one doesn't post it twice."""
+        if "container" not in record:
+            form = {"media_type": "TEXT", "text": text}
+            if parent:
+                form["reply_to_id"] = parent
+            for tries_left in (2, 1, 0):
+                try:
+                    record["container"] = self._call("POST", self._path("threads"), form=form)["id"]
+                    break
+                except AuthError:
+                    raise
+                except ApiError:  # right after a post, replying to it may not work yet
+                    if not parent or not tries_left:
+                        raise
+                    time.sleep(THREADS_WAIT)
+            self.state.save()
+        for _ in range(THREADS_CHECKS):
+            status, problem = self._status(record["container"])
+            if status in ("FINISHED", "PUBLISHED"):
+                break
+            if status in ("ERROR", "EXPIRED"):
+                del record["container"]
+                self.state.save()
+                raise ApiError(f"Threads couldn't make the post: {problem or status}")
+            time.sleep(THREADS_WAIT)
+        else:
+            raise ApiError("Threads is still working on the post")
+        form = {"creation_id": record["container"]}
+        id = self._call("POST", self._path("threads_publish"), form=form)["id"]
+        del record["container"]
+        return id
+
+    def _path(self, what):
+        login = self.state.data.get("threads_login") or {"user": "me"}
+        return f"/v1.0/{login['user']}/{what}"
+
+
+THREADS_WAIT = 5  # seconds between checks whether a post is ready
+THREADS_CHECKS = 24
+NETWORKS = (Bluesky, Mastodon, Threads)
+
+
+def networks_on(config):
+    return [network for network in NETWORKS if config[network.section][network.login[0]]]
+
+
 def is_public(activity):
     return not activity.get("private") and activity.get("visibility", "everyone") == "everyone"
 
 
-def share_on_bluesky(config, state, garmin, activity, songs):
+def share_on(network, config, state, garmin, activity, songs):
     label = name_of(activity)
     if not is_public(activity):
-        log.info("%s: not posted on Bluesky, as not everyone can see it on Strava", label)
+        log.info("%s: not posted on %s, as not everyone can see it on Strava", label, network.name)
         return
-    match, posts = posts_for(config, garmin, activity, songs)
-    if posts and Bluesky(config).share(match, posts):
-        log.info("%s: posted on Bluesky", label)
+    match, posts = posts_for(network, config, garmin, activity, songs)
+    if posts and network(config, state).share(match, posts):
+        log.info("%s: posted on %s", label, network.name)
 
 
 # --- WordPress ---------------------------------------------------------------
@@ -1742,8 +2237,8 @@ def linked(places):
     return out
 
 
-def sources(places, bands):
-    """A line that credits who the links are from. OpenStreetMap asks for it."""
+def sources(config, songs, places, bands):
+    """A line that credits who things are from, as OpenStreetMap and Last.fm ask for."""
     line = []
     if any(where.startswith("at ") for where, _ in places):
         line += [("Park names © ", None)]
@@ -1751,6 +2246,9 @@ def sources(places, bands):
     if any(bands.values()):
         line += [(". Band links from " if line else "Band links from ", None)]
         line += [("MusicBrainz", "https://musicbrainz.org")]
+    if songs and config["lastfm"]["username"]:
+        line += [(". Songs powered by " if line else "Songs powered by ", None)]
+        line += [("AudioScrobbler and Last.fm", LASTFM_LINK)]
     return [("lines", [("", line)])] if line else []
 
 
@@ -1882,7 +2380,7 @@ def compose_article(config, garmin, match, songs):
     if songs:
         parts += [("heading", "The songs I listened to")]
         parts += [("songs", song_items(config, match, songs, streams)[0])]
-    parts += sources([(where, places)], {})
+    parts += sources(config, songs, [(where, places)], {})
     return title, slug, parts + [("credit",)] * config["wordpress"]["credit"]
 
 
@@ -1992,7 +2490,7 @@ def compose_week(config, garmin, monday, days, before, known_bands):
                 parts.append(("lines", [("", rows["Time"] + (f" ({pace})" if pace else ""))]))
             if songs:
                 parts.append(("songs", listed[match["activityId"]][0]))
-    parts += sources(places.values(), bands)
+    parts += sources(config, played, places.values(), bands)
     return title, f"my-week-{monday}", parts + [("credit",)] * config["wordpress"]["credit"]
 
 
@@ -2266,6 +2764,16 @@ def send_alert(config, text):
     return True
 
 
+def send_heartbeat(config):
+    """Tell a monitor, such as Uptime Kuma, that this still runs. True if that worked."""
+    try:
+        http("GET", config["alerts"]["heartbeat_url"])
+    except ApiError as e:
+        log.warning("heartbeat not sent: %s", e)
+        return False
+    return True
+
+
 def report_problem(config, state, what, error, now):
     """Send one alert if `what` keeps failing. Short troubles fix themselves."""
     if not config["alerts"]["url"]:
@@ -2407,11 +2915,12 @@ def poll(config, state, now=None):
     if state.data["since"] is None:
         state.data["since"] = int(now)
         state.save()
-    # Only activities from after Bluesky was turned on are posted.
-    if config["bluesky"]["handle"]:
-        state.data.setdefault("bluesky_since", int(now))
-    else:
-        state.data.pop("bluesky_since", None)
+    # Only activities from after a network was turned on are posted there.
+    for network in NETWORKS:
+        if network in networks_on(config):
+            state.data.setdefault(f"{network.section}_since", int(now))
+        else:
+            state.data.pop(f"{network.section}_since", None)
     # The same for WordPress.
     weekly = config["wordpress"]["posts"] == "weekly"
     if config["wordpress"]["url"]:
@@ -2420,9 +2929,11 @@ def poll(config, state, now=None):
         state.data.pop("wordpress", None)
     entries = state.data["activities"]
     outlets = []  # (name, key in the entry, since when, delay, how to post)
-    if config["bluesky"]["handle"]:
-        delay = config["bluesky"]["delay_minutes"] * 60
-        outlets.append(("Bluesky", "shared", state.data["bluesky_since"], delay, share_on_bluesky))
+    for network in networks_on(config):
+        since = state.data[f"{network.section}_since"]
+        delay = config[network.section]["delay_minutes"] * 60
+        share = functools.partial(share_on, network)
+        outlets.append((network.name, network.key, since, delay, share))
     if config["wordpress"]["url"] and not weekly:
         since = state.data["wordpress"]["since"]
         outlets.append(("WordPress", "blogged", since, POST_DELAY, share_on_wordpress))
@@ -2525,6 +3036,15 @@ def poll(config, state, now=None):
             log.info("%s: finished, with %d song(s)", name, entry["songs"])
         state.save()
 
+    if Threads in networks_on(config):
+        try:
+            if Threads(config, state).renew(now):
+                results.setdefault("Threads", None)
+        except ApiError as e:
+            if state.data.get("threads_login"):
+                log.warning("the login for Threads was not renewed: %s", e)
+            results["Threads"] = e
+
     # By then they are too old to be listed above, so they won't be handled twice.
     keep_after = now - MAX_KEEP_DAYS * 86400
     for key in [k for k, e in entries.items() if e["first_seen"] < keep_after]:
@@ -2561,16 +3081,17 @@ def cmd_run(config, state_dir, args):
         ", making titles" if config["titles"]["enabled"] else "",
         "".join(
             f", posting to {outlet}"
-            for outlet, on in (
-                ("Bluesky", config["bluesky"]["handle"]),
-                ("WordPress", config["wordpress"]["url"]),
-            )
-            if on
+            for outlet in [network.name for network in networks_on(config)]
+            + ["WordPress"] * bool(config["wordpress"]["url"])
         ),
         config["service"]["poll_minutes"],
     )
+    if Threads in networks_on(config):
+        with locked_state(state_dir) as state:
+            if not state.data.get("threads_login"):
+                log.warning("not connected to Threads yet; run 'activity-soundtrack threads-auth'")
     while True:
-        delay = interval
+        delay, alive = interval, True
         try:
             with locked_state(state_dir) as state:
                 check(config, state)
@@ -2582,7 +3103,21 @@ def cmd_run(config, state_dir, args):
             log.error("%s", e)
         except Exception:
             log.exception("unexpected error; will retry")
+            alive = False
+        if alive and config["alerts"]["heartbeat_url"]:
+            send_heartbeat(config)
         time.sleep(delay)
+
+
+def pasted_answer(nonce):
+    """What was added to the address that a browser landed on after signing in."""
+    pasted = input("Paste it here: ").strip()
+    answer = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(pasted).query).items()}
+    if "error" in answer:
+        raise ApiError(f"access was not given: {answer['error']}")
+    if "code" not in answer or answer.get("state") != nonce:
+        raise ApiError("that address isn't the answer to this login; please start again")
+    return answer
 
 
 def cmd_auth(config, state_dir, args):
@@ -2601,12 +3136,7 @@ def cmd_auth(config, state_dir, args):
     print(f"   {config['strava']['oauth_base']}/authorize?{query}\n")
     print("2. The browser then lands on a http://localhost/... page that fails to load.")
     print("   That is expected. Copy the full address from the address bar.\n")
-    pasted = input("Paste it here: ").strip()
-    answer = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(pasted).query).items()}
-    if "error" in answer:
-        raise ApiError(f"Strava reported: {answer['error']}")
-    if "code" not in answer or answer.get("state") != nonce:
-        raise ApiError("that address isn't the answer to this login; please run auth again")
+    answer = pasted_answer(nonce)
     missing = REQUIRED_SCOPES - set(answer.get("scope", "").replace(" ", ",").split(","))
     if missing:
         raise ApiError(
@@ -2918,33 +3448,36 @@ def nothing_to_post(config, section, activity, songs):
     return True
 
 
-def cmd_bluesky(config, state_dir, args):
+def cmd_network(config, state_dir, args):
+    network = args.network
     if not config["garmin"]["enabled"]:
-        raise ConfigError("Bluesky posts are made from Garmin's data, so turn on Garmin first")
-    if args.post and not config["bluesky"]["handle"]:
-        raise ConfigError("set 'handle' and 'app_password' in [bluesky] first")
+        raise ConfigError(f"{network.name} posts are made from Garmin's data, so turn on Garmin first")
+    if args.post and network not in networks_on(config):
+        needed = " and ".join(f"'{key}'" for key in network.login)
+        raise ConfigError(f"set {needed} in [{network.section}] first")
     with locked_state(state_dir) as state:
         strava = Strava(config, state)
         activity = strava.activity(args.id) if args.id else strava.latest_activity()
         songs = activity_songs(config, activity) if activity else []
-        if nothing_to_post(config, "bluesky", activity, songs):
+        if nothing_to_post(config, network.section, activity, songs):
             return
-        match, posts = posts_for(config, Garmin(state_dir), activity, songs)
+        match, posts = posts_for(network, config, Garmin(state_dir), activity, songs)
         if not posts:
             print("This isn't posted, as it has no distance.")
             return
         for n, text in enumerate(posts):
-            print(f"--- {f'Reply {n}' if n else 'Post'}, {len(text)} characters ---\n{text}\n")
+            size = network.measure(text)
+            print(f"--- {f'Reply {n}' if n else 'Post'}, {size} characters ---\n{text}\n")
         if not is_public(activity):
             print("Not everyone can see this activity on Strava, so the service wouldn't post it.")
         if not args.post:
             print("Preview: nothing was posted. Add --post to post it.")
             return
-        added = Bluesky(config).share(match, posts)
+        added = network(config, state).share(match, posts)
         print("Posted." if added else "Already posted before, so nothing was added.")
         entry = state.data["activities"].get(str(activity["id"]))
         if entry:
-            entry["shared"] = True
+            entry[network.key] = True
             state.save()
 
 
@@ -2997,11 +3530,41 @@ def cmd_wordpress(config, state_dir, args):
 
 
 def cmd_test_alert(config, state_dir, args):
-    if not config["alerts"]["url"]:
+    alerts = config["alerts"]
+    if not alerts["url"] and not alerts["heartbeat_url"]:
         raise ConfigError("set 'url' in [alerts] or ALERTS_URL first")
-    if not send_alert(config, "This is a test. Alerts are working."):
-        raise ApiError("the alert was not accepted; see above")
-    print("Sent. Check that it arrived.")
+    if alerts["url"]:
+        if not send_alert(config, "This is a test. Alerts are working."):
+            raise ApiError("the alert was not accepted; see above")
+        print("Alert sent. Check that it arrived.")
+    if alerts["heartbeat_url"]:
+        if not send_heartbeat(config):
+            raise ApiError("the heartbeat was not accepted; see above")
+        print("Heartbeat sent. Check that your monitor shows it.")
+
+
+def cmd_threads_auth(config, state_dir, args):
+    settings = config["threads"]
+    if Threads not in networks_on(config):
+        raise ConfigError("set 'app_id' and 'app_secret' in [threads] first")
+    nonce = secrets.token_urlsafe(16)
+    query = urllib.parse.urlencode(
+        {
+            "client_id": settings["app_id"],
+            "redirect_uri": settings["redirect_uri"],
+            "scope": Threads.SCOPES,
+            "response_type": "code",
+            "state": nonce,
+        }
+    )
+    print("1. Open this address in a browser on any computer and allow access:\n")
+    print(f"   {settings['oauth_url']}?{query}\n")
+    print(f"2. The browser then goes to {settings['redirect_uri']}..., which probably fails to load.")
+    print("   That is expected. Copy the full address from the address bar.\n")
+    answer = pasted_answer(nonce)
+    with locked_state(state_dir) as state:
+        name = Threads(config, state).sign_in(answer["code"])
+    print(f"\nConnected to Threads{f' as @{name}' if name else ''}.")
 
 
 def cmd_garmin_auth(config, state_dir, args):
@@ -3043,6 +3606,9 @@ def main(argv=None):
     commands.add_parser(
         "garmin-auth", help="connect to Garmin (once, optional)"
     ).set_defaults(func=cmd_garmin_auth)
+    commands.add_parser(
+        "threads-auth", help="connect to Threads (once, optional)"
+    ).set_defaults(func=cmd_threads_auth)
     commands.add_parser("run", help="run the service loop").set_defaults(func=cmd_run)
     process = commands.add_parser("process", help="handle one activity now")
     process.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
@@ -3060,10 +3626,13 @@ def main(argv=None):
         command.add_argument("--titles", action="store_true", help=titles)
         command.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
         command.set_defaults(func=func)
-    bluesky = commands.add_parser("bluesky", help="show the Bluesky post for an activity")
-    bluesky.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
-    bluesky.add_argument("--post", action="store_true", help="also post it, for all to see")
-    bluesky.set_defaults(func=cmd_bluesky)
+    for network in NETWORKS:
+        command = commands.add_parser(
+            network.section, help=f"show the {network.name} post for an activity"
+        )
+        command.add_argument("id", nargs="?", type=int, help="activity id (default: the latest)")
+        command.add_argument("--post", action="store_true", help="also post it, for all to see")
+        command.set_defaults(func=cmd_network, network=network)
     wordpress = commands.add_parser("wordpress", help="show the WordPress post for a week or activity")
     wordpress.add_argument(
         "what", nargs="?", type=week_or_id, metavar="DATE_OR_ID",

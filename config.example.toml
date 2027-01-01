@@ -10,8 +10,8 @@ client_secret = ""
 # Strava plans to move its API to a new address in 2027. When it does, change this:
 # api_base = "https://www.strava.com/api/v3"
 
-# Where your listens come from: fill in exactly one of
-# [listenbrainz], [maloja] or [tealfm].
+# Where your listens come from: fill in exactly one of [listenbrainz], [maloja], [koito],
+# [multiscrobbler], [tautulli], [tealfm], [lastfm] or [librefm].
 
 [listenbrainz]
 username = ""
@@ -22,9 +22,40 @@ username = ""
 # Address of your Maloja server, e.g. "http://192.168.1.10:42010". No API key needed.
 url = ""
 
+[koito]
+# Address of your Koito server, e.g. "http://192.168.1.10:4110".
+url = ""
+# Only if your server asks for a login to see your listens.
+# api_key = ""
+
+[multiscrobbler]
+# Address of your multi-scrobbler server, e.g. "http://192.168.1.10:9078".
+url = ""
+# Only if it has an admin password. From its settings, under "Account"; a read key is enough.
+# api_key = ""
+# The names of its sources to use. Empty means all of them.
+# sources = []
+
+[tautulli]
+# For music played on Plex. Address of your Tautulli server, e.g. "http://192.168.1.10:8181".
+url = ""
+# From Tautulli's settings, under "Web Interface".
+api_key = ""
+# Your username on Plex, so that what others play on your server doesn't count.
+user = ""
+
 [tealfm]
 # The handle you sign in to teal.fm with, e.g. "you.bsky.social". No password needed.
 handle = ""
+
+[lastfm]
+username = ""
+# From https://www.last.fm/api/account/create. Needs a paid Pro subscription.
+api_key = ""
+
+[librefm]
+# Listens are public, so no key is needed.
+username = ""
 
 [garmin]
 # Also add the songs to the notes of the same activity on Garmin Connect.
@@ -94,6 +125,30 @@ units = "km"
 # End the replies with a link to this program.
 # credit = false
 
+[mastodon]
+# The same as [bluesky], for the server your Mastodon account is on.
+# url = "https://mastodon.social"
+# An access token with only the scope write:statuses, from "Development" in its settings.
+# token = ""
+# "public", "unlisted" or "private", which is for followers only.
+# visibility = "public"
+# delay_minutes = 60
+# full_list = true
+# without_songs = false
+# credit = false
+
+[threads]
+# The same as [bluesky], for Threads. Needs a free Meta app, and a one-time "threads-auth";
+# see the README.
+# app_id = ""
+# app_secret = ""
+# Must be exactly as in the settings of the Meta app.
+# redirect_uri = "https://localhost/"
+# delay_minutes = 60
+# full_list = true
+# without_songs = false
+# credit = false
+
 [wordpress]
 # Write about your activities on your own WordPress blog. Needs [garmin], as the posts are
 # made from its data. See the README before turning it on.
@@ -128,3 +183,6 @@ units = "km"
 # url = ""
 # Only for ntfy topics that need an access token.
 # token = ""
+# An address to call after every check, so that a monitor such as Uptime Kuma can tell you
+# when this program has stopped.
+# heartbeat_url = ""

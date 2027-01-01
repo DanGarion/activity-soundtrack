@@ -15,7 +15,17 @@ services:
       STRAVA_CLIENT_SECRET: ${STRAVA_CLIENT_SECRET:-}
       LISTENBRAINZ_USERNAME: ${LISTENBRAINZ_USERNAME:-}
       MALOJA_URL: ${MALOJA_URL:-}
+      KOITO_URL: ${KOITO_URL:-}
+      KOITO_API_KEY: ${KOITO_API_KEY:-}
+      MULTISCROBBLER_URL: ${MULTISCROBBLER_URL:-}
+      MULTISCROBBLER_API_KEY: ${MULTISCROBBLER_API_KEY:-}
+      TAUTULLI_URL: ${TAUTULLI_URL:-}
+      TAUTULLI_API_KEY: ${TAUTULLI_API_KEY:-}
+      TAUTULLI_USER: ${TAUTULLI_USER:-}
       TEALFM_HANDLE: ${TEALFM_HANDLE:-}
+      LASTFM_USERNAME: ${LASTFM_USERNAME:-}
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      LIBREFM_USERNAME: ${LIBREFM_USERNAME:-}
       GARMIN_ENABLED: ${GARMIN_ENABLED:-}
       TITLES_ENABLED: ${TITLES_ENABLED:-}
       TITLES_UNITS: ${TITLES_UNITS:-}
@@ -23,17 +33,22 @@ services:
       FORMAT_PACE: ${FORMAT_PACE:-}
       BLUESKY_HANDLE: ${BLUESKY_HANDLE:-}
       BLUESKY_APP_PASSWORD: ${BLUESKY_APP_PASSWORD:-}
+      MASTODON_URL: ${MASTODON_URL:-}
+      MASTODON_TOKEN: ${MASTODON_TOKEN:-}
+      THREADS_APP_ID: ${THREADS_APP_ID:-}
+      THREADS_APP_SECRET: ${THREADS_APP_SECRET:-}
       WORDPRESS_URL: ${WORDPRESS_URL:-}
       WORDPRESS_USERNAME: ${WORDPRESS_USERNAME:-}
       WORDPRESS_APP_PASSWORD: ${WORDPRESS_APP_PASSWORD:-}
       WORDPRESS_POSTS: ${WORDPRESS_POSTS:-}
       WORDPRESS_STATUS: ${WORDPRESS_STATUS:-}
       ALERTS_URL: ${ALERTS_URL:-}
+      ALERTS_HEARTBEAT_URL: ${ALERTS_HEARTBEAT_URL:-}
       SERVICE_LOG_EVERY_CHECK: ${SERVICE_LOG_EVERY_CHECK:-}
     volumes:
       - ${APP_DIR:-.}/config:/etc/activity-soundtrack:ro
       - ${APP_DIR:-.}/data:/var/lib/activity-soundtrack
-      # Only if your Maloja server uses a private certificate that this host trusts:
+      # Only if your own music server uses a private certificate that this host trusts:
       # - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
     read_only: true
     tmpfs: [/tmp]

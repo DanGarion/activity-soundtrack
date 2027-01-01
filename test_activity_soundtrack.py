@@ -86,6 +86,82 @@ class Fake(BaseHTTPRequestHandler):
             rows = [s for s in srv.scrobbles if first <= s["time"] < last + 86400]
             return self.reply({"status": "ok", "list": rows[::-1]})
 
+        if url.path.startswith("/koito/apis/web/v1/"):
+            assert self.headers["Authorization"] == "Token key"
+            if "/track/" in url.path:
+                return self.reply({"id": 5, "duration": 200})
+            rows = [s for s in srv.scrobbles if int(query["from"]) <= s["time"] <= int(query["to"])][::-1]
+            size, page = 2, int(query["page"])
+            return self.reply({"items": [{
+                "time": datetime.fromtimestamp(s["time"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "track": {"id": 5, "title": s["track"]["title"],
+                          "artists": [{"id": 1, "name": a} for a in s["track"]["artists"]]},
+            } for s in rows[(page - 1) * size:page * size]], "has_next_page": page * size < len(rows)})
+        if url.path == "/multi/api/components":
+            assert self.headers["Authorization"] == "Bearer key"
+            return self.reply([{"id": 1, "mode": "source", "name": "Plex"}, {"id": 2, "mode": "client", "name": "M"},
+                               {"id": 3, "mode": "source", "name": "Spotify"}])
+        if url.path.startswith("/multi/api/components/"):
+            id = url.path.split("/")[4]
+            assert id in "13" and query["playedAt[type]"] == "between" and int(query["limit"]) <= 100
+            first, last = (datetime.fromisoformat(query[f"playedAt[range][{i}]"]).timestamp() for i in (0, 1))
+            rows = [s for s in srv.scrobbles if first <= s["time"] <= last and s.get("source", "1") == id]
+            start = int(query["offset"])
+            return self.reply({"data": [{
+                "state": s.get("state", "discovered"),
+                "playedAt": datetime.fromtimestamp(s["time"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "play": {"data": {"track": {"name": s["track"]["title"]}, "duration": s["track"].get("length"),
+                                  "artists": [{"name": a} for a in s["track"]["artists"]]}, "meta": {}},
+            } for s in rows[start:start + 100]], "meta": {"total": len(rows)}})
+        if url.path == "/plex/api/v2":
+            assert self.headers["X-Api-Key"] == "key" and "apikey" not in query
+            assert (query["cmd"], query["user"], query["media_type"]) == ("get_history", "me", "track")
+            if srv.limited:
+                return self.reply({"response": {"result": "error", "message": "Oops", "data": {}}})
+            tz = timezone(timedelta(hours=srv.tz))
+            after, before = (datetime.strptime(query[k], "%Y-%m-%d").replace(tzinfo=tz).timestamp()
+                             for k in ("after", "before"))
+            rows = [s for s in srv.scrobbles if after < s["time"] < before]
+            start = int(query["start"])
+            return self.reply({"response": {"result": "success", "message": None, "data": {"data": [{
+                "started": s["time"], "play_duration": s.get("duration", 200), "title": s["track"]["title"],
+                "grandparent_title": "Various Artists" if "own" in s else s["track"]["artists"][0],
+                "original_title": s.get("own"),
+            } for s in rows[start:start + int(query["length"])]]}}})
+        if url.path in ("/lastfm/", "/librefm/"):
+            assert query["method"] == "user.getrecenttracks" and query["format"] == "json"
+            if url.path == "/lastfm/" and query.get("api_key") != "key":
+                return self.reply({"error": 10, "message": "Invalid API key"}, 403)
+            rows = [s for s in srv.scrobbles if query["user"] == "me"
+                    and int(query.get("from", 0)) < s["time"] < int(query.get("to", 1e11))][::-1]
+            size, page = int(query["limit"]), int(query.get("page", 1))
+            rows = [{"artist": {"#text": s["track"]["artists"][0], "mbid": ""}, "name": s["track"]["title"],
+                     "date": {"uts": str(s["time"]), "#text": ""}} for s in rows[(page - 1) * size:page * size]]
+            if url.path == "/librefm/" and not rows:
+                return self.reply({"error": "7", "message": "Invalid resource specified"})
+            if url.path == "/lastfm/" and page == 1:
+                rows.insert(0, {"artist": {"#text": "Now"}, "name": "Playing", "@attr": {"nowplaying": "true"}})
+            return self.reply({"recenttracks": {"track": rows[0] if len(rows) == 1 else rows}})
+
+        if url.path == "/masto/api/v2/instance":
+            return self.reply({"configuration": {"statuses": {"max_characters": srv.toot_length}}})
+        if url.path == "/masto/api/v1/statuses":
+            if self.headers["Authorization"] != "Bearer tok":
+                return self.reply({"error": "The access token is invalid"}, 401)
+            key = self.headers["Idempotency-Key"]
+            if key not in srv.toots:
+                if len(srv.toots) >= srv.most_posts:
+                    return self.reply({"error": "x"}, 503)
+                srv.toots[key] = {"id": str(100 + len(srv.toots)), **form}
+                if len(srv.toots) == srv.lost_answer:  # posted, but the answer doesn't arrive
+                    return self.reply({"error": "x"}, 504)
+            return self.reply(srv.toots[key])
+        if url.path.startswith("/thr/"):
+            return self.threads(srv, url.path.removeprefix("/thr"), query, form)
+        if url.path == "/beat":
+            srv.beats += 1
+            return self.reply({"ok": True}, 200 if srv.alerts_work else 500)
+
         if url.path == "/xrpc/com.atproto.identity.resolveHandle":
             assert query["handle"] == "me.example"
             return self.reply({"did": "did:plc:me"})
@@ -189,6 +265,42 @@ class Fake(BaseHTTPRequestHandler):
             activity.update(form)
         return self.reply(activity)
 
+    def threads(self, srv, path, query, form):
+        if path == "/oauth/access_token":
+            assert (form["client_id"], form["client_secret"], form["grant_type"], form["code"]) == (
+                "55", "sec", "authorization_code", "c0de"), form
+            return self.reply({"access_token": "short", "user_id": 77})
+        if path == "/access_token":
+            assert query == {"grant_type": "th_exchange_token", "client_secret": "sec", "access_token": "short"}
+            return self.reply({"access_token": srv.thread_token, "token_type": "bearer", "expires_in": 5183944})
+        if self.headers["Authorization"] != f"Bearer {srv.thread_token}":
+            return self.reply({"error": {"message": "Session has expired", "type": "OAuthException", "code": 190}}, 400)
+        if path == "/refresh_access_token":
+            assert query == {"grant_type": "th_refresh_token", "access_token": srv.thread_token}
+            srv.thread_token += "+"
+            return self.reply({"access_token": srv.thread_token, "token_type": "bearer", "expires_in": 5183944})
+        if path == "/v1.0/me":
+            return self.reply({"id": "77", "username": "me"})
+        if path == "/v1.0/77/threads":
+            if form.get("reply_to_id") and srv.hiccups:
+                srv.hiccups -= 1
+                return self.reply({"error": {"message": "does not exist", "code": 24}}, 400)
+            srv.containers.append({**form, "checks": 0, "post": None})
+            return self.reply({"id": str(len(srv.containers))})
+        if path == "/v1.0/77/threads_publish":
+            container = srv.containers[int(form["creation_id"]) - 1]
+            assert container["checks"] > 1
+            if container["post"] is None:
+                container["post"] = f"p{form['creation_id']}"
+                srv.threads.append(container)
+                if len(srv.threads) == srv.lost_answer:
+                    return self.reply({"error": {"message": "x", "code": 2}}, 500)
+            return self.reply({"id": container["post"]})
+        container = srv.containers[int(path.removeprefix("/v1.0/")) - 1]
+        container["checks"] += 1
+        status = "PUBLISHED" if container["post"] else "FINISHED" if container["checks"] > 1 else "IN_PROGRESS"
+        return self.reply({"id": "1", "status": srv.container_status or status})
+
     do_GET = do_POST = do_PUT = handle_any
 
 
@@ -200,6 +312,10 @@ class EndToEnd(unittest.TestCase):
         self.srv.activities, self.srv.streams = {}, None
         self.srv.alerts, self.srv.alerts_work = [], True
         self.srv.posts, self.srv.most_posts = {}, 99
+        self.srv.scrobbles, self.srv.tz = [], 0
+        self.srv.toots, self.srv.toot_length, self.srv.lost_answer = {}, 500, None
+        self.srv.containers, self.srv.threads, self.srv.thread_token = [], [], "long"
+        self.srv.hiccups, self.srv.container_status, self.srv.beats = 0, None, 0
         self.srv.blog, self.srv.blog_logins, self.srv.blog_works = [], set(), True
         self.srv.band_busy = 0
         self.srv.band_queries, self.srv.recordings, self.srv.band_urls = [], [], []
@@ -216,7 +332,7 @@ class EndToEnd(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         base = f"http://127.0.0.1:{self.srv.server_port}"
-        for name, value in (("MUSICBRAINZ", base), ("BAND_WAIT", 0)):
+        for name, value in (("MUSICBRAINZ", base), ("BAND_WAIT", 0), ("THREADS_WAIT", 0)):
             patch = mock.patch.object(app, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -836,6 +952,277 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(self.texts()), count)
         self.srv.listens = []
         self.assertIn("nothing to post", self.cli("bluesky")[1])
+
+    # --- Mastodon and Threads ---
+
+    def use_network(self, network, **changes):
+        lib = self.use_bluesky(**changes)
+        base = f"http://127.0.0.1:{self.srv.server_port}"
+        self.config["bluesky"].update(handle="", app_password="")
+        if network == "mastodon":
+            self.config["mastodon"].update(url=f"{base}/masto/", token="tok")
+        else:
+            self.config["threads"].update(app_id="55", app_secret="sec", api_base=f"{base}/thr")
+        patch = mock.patch.object(app, "load_config", return_value=self.config)
+        patch.start()
+        self.addCleanup(patch.stop)
+        if network == "threads":
+            self.sign_in()
+        self.poll(START)
+        return lib
+
+    def sign_in(self, answer="https://localhost/?code=c0de&state=nonce#_"):
+        with mock.patch("builtins.input", return_value=answer), \
+                mock.patch.object(app.secrets, "token_urlsafe", return_value="nonce"):
+            return self.cli("threads-auth")
+
+    def test_mastodon(self):
+        lib = self.use_network("mastodon")
+        self.srv.listens.append(listen(START + 1600, "@home", "@someone"))
+        self.srv.toot_length = 300
+        self.poll(END + 700)
+        self.assertEqual(self.srv.toots, {})
+        self.poll(END + 3700)
+        toots = list(self.srv.toots.values())
+        self.assertGreater(len(toots), 2)
+        self.assertLessEqual(max(len(t["status"]) for t in toots), 300)
+        self.assertEqual("\n".join(t["status"] for t in toots[1:]).replace("\u200b", ""),
+                         lib.activities[7]["description"])
+        self.assertNotRegex(json.dumps(toots, ensure_ascii=False), r"@\w|Oslo")
+        self.assertEqual([t["visibility"] for t in toots], ["public"] + ["unlisted"] * (len(toots) - 1))
+        self.assertEqual([t.get("in_reply_to_id") for t in toots], [None] + [t["id"] for t in toots[:-1]])
+        self.poll(END + 9000)
+        self.assertIn("Already posted", self.cli("mastodon", "1", "--post")[1])
+        self.assertEqual(len(self.srv.toots), len(toots))
+
+    def test_mastodon_continues_after_trouble(self):
+        self.use_network("mastodon")
+        self.srv.lost_answer, self.srv.most_posts = 1, 2
+        for late in (3700, 6000):
+            self.poll(END + late)
+            self.assertEqual(len(self.srv.toots), 1 if late == 3700 else 2)
+        self.srv.listens.append(listen(START + 1600, "Too late"))
+        self.srv.most_posts = 99
+        self.poll(END + 9000)
+        toots = list(self.srv.toots.values())
+        self.assertEqual([t.get("in_reply_to_id") for t in toots], [None] + [t["id"] for t in toots[:-1]])
+        self.assertNotIn("Too late", str(toots))  # one thread, with one list
+
+    def test_mastodon_settings(self):
+        self.use_network("mastodon", visibility="only_me")
+        self.srv.toot_length = 5000
+        self.config["mastodon"].update(visibility="private", credit=True)
+        self.poll(END + 3700)
+        self.assertEqual(self.srv.toots, {})  # not public on Strava
+        out = self.cli("mastodon", "1")[1]
+        self.assertIn("--- Reply 1,", out)
+        self.assertNotIn("Reply 2", out)
+        self.assertIn("nothing was posted", out)
+        self.assertIn("Posted.", self.cli("mastodon", "1", "--post")[1])
+        toots = list(self.srv.toots.values())
+        self.assertEqual({t["visibility"] for t in toots}, {"private"})
+        self.assertTrue(toots[-1]["status"].endswith("https://github.com/DanGarion/activity-soundtrack"))
+        self.config["mastodon"]["token"] = "wrong"
+        self.config["alerts"]["url"] = f"http://127.0.0.1:{self.srv.server_port}/alert/topic"
+        self.add_activity(1)
+        state = app.State(self.dir)
+        state.data["activities"], state.data["posted"] = {}, {}
+        state.save()
+        self.check(END + 3700)
+        [text] = self.alerted()
+        self.assertIn("Mastodon didn't accept the access token", text)
+        self.assertNotIn("wrong", text)
+
+    def test_threads(self):
+        lib = self.use_network("threads")
+        self.srv.hiccups = 2
+        self.poll(END + 3700)
+        posts = self.srv.threads
+        self.assertGreater(len(posts), 1)
+        self.assertEqual("\n".join(p["text"] for p in posts[1:]), lib.activities[7]["description"])
+        self.assertLessEqual(max(app.Threads.measure(p["text"]) for p in posts), 500)
+        self.assertEqual({p["media_type"] for p in posts}, {"TEXT"})
+        self.assertEqual([p.get("reply_to_id") for p in posts], [None] + [p["post"] for p in posts[:-1]])
+        count = len(posts)
+        self.poll(END + 9000)
+        self.assertIn("Already posted", self.cli("threads", "1", "--post")[1])
+        self.assertEqual(len(posts), count)
+
+    def test_threads_posts_nothing_twice(self):
+        self.use_network("threads")
+        self.srv.lost_answer = 1
+        self.poll(END + 3700)
+        self.assertEqual(len(self.srv.threads), 1)
+        self.poll(END + 6000)
+        texts = [p["text"] for p in self.srv.threads]
+        self.assertGreater(len(texts), 1)
+        self.assertEqual(len(set(texts)), len(texts))
+
+    def test_threads_post_that_cannot_be_made(self):
+        self.use_network("threads")
+        for status, error in (("EXPIRED", "couldn't make the post"), ("IN_PROGRESS", "still working")):
+            self.srv.container_status = status
+            with contextlib.redirect_stderr(io.StringIO()) as caught:
+                self.cli("threads", "1", "--post")
+            self.assertIn(error, caught.getvalue())
+        self.srv.container_status = None
+        self.assertIn("Posted.", self.cli("threads", "1", "--post")[1])
+
+    def test_threads_login(self):
+        self.use_network("threads")
+        self.assertIn("Connected to Threads as @me", self.sign_in()[1])
+        for answer in ("https://localhost/?error=access_denied&state=nonce", "https://localhost/?code=c&state=x"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.sign_in(answer)[0], 1)
+
+        def login():
+            return app.State(self.dir).data["threads_login"]
+
+        now = app.time.time()
+        with mock.patch.object(app.Strava, "activities", return_value=[]):
+            self.poll(now + 6 * 86400)
+            self.assertEqual(login()["token"], "long+")
+            self.poll(now + 8 * 86400)
+            self.assertEqual((login()["token"], login()["user"]), ("long++", "77"))
+            self.assertGreater(login()["expires"], now + 59 * 86400)
+            self.srv.thread_token = "revoked"
+            self.config["alerts"]["url"] = f"http://127.0.0.1:{self.srv.server_port}/alert/topic"
+            self.check(now + 20 * 86400)
+            self.check(now + 20 * 86400 + 300)
+            [text] = self.alerted()
+            self.assertIn("run 'activity-soundtrack threads-auth' again", text)
+            self.assertNotIn("long+", text)
+
+    def test_threads_without_login(self):
+        self.use_network("threads")
+        state = app.State(self.dir)
+        del state.data["threads_login"]
+        state.save()
+        self.config["alerts"]["url"] = f"http://127.0.0.1:{self.srv.server_port}/alert/topic"
+        self.check(END + 700)
+        self.check(END + 3700)
+        [text] = self.alerted()
+        self.assertIn("not connected to Threads yet", text)
+        self.assertIsNotNone(self.description())
+
+    def test_several_networks(self):
+        self.use_network("mastodon")
+        self.config["bluesky"].update(handle="me.example", app_password="app-pass")
+        self.poll(START)
+        self.srv.most_posts = 0  # trouble at both, though not on Strava
+        self.poll(END + 3700)
+        self.assertIsNotNone(self.description())
+        self.srv.most_posts = 99
+        self.poll(END + 6000)
+        self.assertGreater(len(self.srv.toots), 1)
+        self.assertGreater(len(self.srv.posts), 1)
+
+    # --- more sources ---
+
+    def use_source(self, section, **settings):
+        self.config["listenbrainz"]["username"] = ""
+        self.config[section].update(settings)
+
+    def scrobble(self, at, title, **extra):
+        return {"time": at, "track": {"artists": ["A", "B"], "title": title}, **extra}
+
+    def found(self):
+        return [(s.title, s.artist) for s in app.activity_songs(self.config, self.srv.activities[1])]
+
+    def test_koito(self):
+        self.use_source("koito", url=f"http://127.0.0.1:{self.srv.server_port}/koito/", api_key="key")
+        self.srv.scrobbles = [self.scrobble(START - 9000, "Old"), self.scrobble(START - 500, "Done"),
+                              self.scrobble(START - 100, "Playing"), self.scrobble(START + 150, "One"),
+                              self.scrobble(START + 500, "Two"), self.scrobble(END, "After")]
+        self.assertEqual(self.found(), [("Playing", "A, B"), ("One", "A, B"), ("Two", "A, B")])
+
+    def test_multiscrobbler(self):
+        self.use_source("multiscrobbler", url=f"http://127.0.0.1:{self.srv.server_port}/multi", api_key="key")
+        many = [self.scrobble(START + 10 + 30 * i, f"S{i}") for i in range(110)]
+        self.srv.scrobbles = [*many, self.scrobble(START + 11, "S0", source="3"),
+                              self.scrobble(START + 3400, "Skipped", state="discarded"),
+                              self.scrobble(START + 3500, "Other", source="3")]
+        self.assertEqual([t for t, _ in self.found()], [f"S{i}" for i in range(110)] + ["Other"])
+        self.config["multiscrobbler"]["sources"] = ["spotify"]
+        self.assertEqual([t for t, _ in self.found()], ["S0", "Other"])
+        self.config["multiscrobbler"]["sources"] = ["Deezer"]
+        with self.assertRaisesRegex(app.ApiError, "no source named 'Deezer'"):
+            self.found()
+
+    def test_tautulli(self):
+        self.use_source("tautulli", url=f"http://127.0.0.1:{self.srv.server_port}/plex", api_key="key", user="me")
+        self.srv.scrobbles = [self.scrobble(START - 100, "Playing"), self.scrobble(START + 100, "No", duration=5),
+                              self.scrobble(START + 110, "Mix", own="Real Artist"), self.scrobble(END - 100, "Last")]
+        for self.srv.tz in (-12, 0, 14):
+            self.assertEqual(self.found(), [("Playing", "A"), ("Mix", "Real Artist"), ("Last", "A")])
+        self.srv.limited = True
+        with self.assertRaisesRegex(app.ApiError, "Tautulli reported: Oops"):
+            self.found()
+
+    def test_lastfm(self):
+        self.use_source("lastfm", username="me", api_key="key",
+                        api_base=f"http://127.0.0.1:{self.srv.server_port}/lastfm/")
+        self.assertEqual(self.found(), [])
+        self.srv.scrobbles = [self.scrobble(START, "One")]
+        self.assertEqual(self.found(), [("One", "A")])
+        self.srv.scrobbles = [self.scrobble(START + i * 8, f"S{i}") for i in range(440)]
+        self.assertEqual(len(self.found()), 440)
+        self.srv.scrobbles = self.srv.scrobbles[:40:20]
+        self.srv.activities[1]["description"] = "Mine"
+        self.poll()
+        self.assertEqual(self.description(), f"Mine\n\n{HEADER}\n1. S0 – A\n2. S20 – A\n{app.LASTFM_CREDIT}")
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.cli("undo", "2027-01-15")
+        self.assertEqual(self.description(), "Mine")
+        self.config["lastfm"]["api_key"] = "secret"
+        with self.assertRaisesRegex(app.ApiError, "Invalid API key") as caught:
+            self.found()
+        self.assertNotIn("secret", str(caught.exception))
+
+    def test_lastfm_credit(self):
+        self.use_bluesky()
+        self.use_source("lastfm", username="me", api_key="key",
+                        api_base=f"http://127.0.0.1:{self.srv.server_port}/lastfm/")
+        self.srv.scrobbles = [self.scrobble(START + 10, "One")]
+        self.config["bluesky"].update(full_list=False, credit=True)
+        self.poll(END + 3700)
+        *_, last = [p for _, p in sorted(self.srv.posts.items())]
+        found = [last["text"].encode()[f["index"]["byteStart"]:f["index"]["byteEnd"]].decode() for f in last["facets"]]
+        self.assertEqual(sorted(found), ["github.com/DanGarion/activity-soundtrack", "https://www.last.fm"])
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.assertIn("Songs powered by AudioScrobbler and Last.fm <https://www.last.fm>",
+                          self.cli("wordpress", "1")[1])
+
+    def test_librefm(self):
+        self.use_source("librefm", username="me", api_base=f"http://127.0.0.1:{self.srv.server_port}/librefm/")
+        self.srv.scrobbles = [self.scrobble(START - 9000, "Old")]
+        self.assertEqual(self.found(), [])
+        self.srv.scrobbles += [self.scrobble(START + i * 17, f"S{i}") for i in range(200)]
+        self.assertEqual(len(self.found()), 200)
+        self.config["librefm"]["username"] = "nobody"
+        with self.assertRaisesRegex(app.ApiError, "Libre.fm reported"):
+            self.found()
+
+    def test_heartbeat(self):
+        self.config["alerts"]["heartbeat_url"] = f"http://127.0.0.1:{self.srv.server_port}/beat"
+
+        class Stop(Exception):
+            pass
+
+        def rounds(*problems):
+            with mock.patch.object(app, "check", side_effect=problems), \
+                    mock.patch.object(app.time, "sleep", side_effect=[None] * (len(problems) - 1) + [Stop]), \
+                    self.assertLogs("activity-soundtrack"), self.assertRaises(Stop):
+                app.cmd_run(self.config, self.dir, None)
+
+        rounds(None, app.ApiError("x"), KeyError("x"))  # the last one means it's broken
+        self.assertEqual(self.srv.beats, 2)
+        self.srv.alerts_work = False
+        rounds(None, None)
+        self.assertEqual(self.srv.beats, 4)
+        self.srv.alerts_work = True
+        with mock.patch.object(app, "load_config", return_value=self.config):
+            self.assertIn("Heartbeat sent", self.cli("test-alert")[1])
 
     def use_wordpress(self, posts, **activities):
         lib = self.use_garmin(**activities)
@@ -1480,6 +1867,13 @@ class Titles(unittest.TestCase):
         self.assertEqual(len(posts(*names)), 1)
         self.assertIn("with 1 song by X.", posts(("X", "One"))[0])
 
+    def test_length_on_threads(self):
+        self.assertEqual(app.Threads.measure("é – 中…"), 6)
+        self.assertEqual(app.Threads.measure("🥇⚡"), 7)
+        for length in range(1, 600, 7):
+            for char in "a🥇":
+                self.assertLessEqual(app.Threads.measure(app.shorten(char * length, 500, app.Threads.measure)), 500)
+
     def test_record_keys(self):
         for microseconds in (0, 1_800_000_000_123_456):
             self.assertEqual(app.tid_time(app.make_tid(microseconds)), microseconds // 1_000_000)
@@ -1675,6 +2069,35 @@ class Config(unittest.TestCase):
         with self.assertRaisesRegex(app.ConfigError, "Garmin's data"):
             self.load(**self.ENV, BLUESKY_HANDLE="a.b", BLUESKY_APP_PASSWORD="p")
 
+    def test_more_sources(self):
+        env = {k: v for k, v in self.ENV.items() if k != "MALOJA_URL"}
+        for change, error in (
+            ({"KOITO_URL": "http://k"}, None), ({"KOITO_URL": "k:80"}, "should start with http"),
+            ({"KOITO_URL": "http://k", "LIBREFM_USERNAME": "me"}, "exactly one"),
+            ({"MULTISCROBBLER_URL": "http://m", "MULTISCROBBLER_SOURCES": "a,b"}, None),
+            ({"TAUTULLI_URL": "http://t", "TAUTULLI_API_KEY": "k"}, "TAUTULLI_USER"),
+            ({"TAUTULLI_URL": "http://t", "TAUTULLI_API_KEY": "k", "TAUTULLI_USER": "u"}, None),
+            ({"LASTFM_USERNAME": "me"}, "LASTFM_API_KEY"), ({"LIBREFM_USERNAME": "me"}, None),
+        ):
+            if error:
+                with self.assertRaisesRegex(app.ConfigError, error):
+                    self.load(**env, **change)
+            else:
+                self.load(**env, **change)
+
+    def test_network_settings(self):
+        env = dict(self.ENV, GARMIN_ENABLED="true", MASTODON_URL="https://m.example", MASTODON_TOKEN="t",
+                   THREADS_APP_ID="123", THREADS_APP_SECRET="s")
+        self.assertEqual(self.load(**env)["threads"]["app_id"], "123")
+        for error, change in (
+            ("Mastodon needs both 'url' and 'token'", {"MASTODON_TOKEN": ""}),
+            ("Threads needs both", {"THREADS_APP_ID": ""}), ("https", {"MASTODON_URL": "http://m"}),
+            ("public, unlisted", {"MASTODON_VISIBILITY": "x"}), ("Garmin's data", {"GARMIN_ENABLED": ""}),
+            ("ALERTS_HEARTBEAT_URL", {"ALERTS_HEARTBEAT_URL": "kuma"}),
+        ):
+            with self.assertRaisesRegex(app.ConfigError, error):
+                self.load(**{**env, **change})
+
     def test_title_style(self):
         titles = self.load(**self.ENV, TITLES_STYLE="🎵 {song}", TITLES_AVOID="a b, c")["titles"]
         self.assertEqual((titles["style"], titles["avoid"]), ("🎵 {song}", ["a b", "c"]))
@@ -1718,7 +2141,7 @@ class Config(unittest.TestCase):
 
 class Songs(unittest.TestCase):
     def test_remove_block(self):
-        config = {"format": dict(app.DEFAULTS["format"])}
+        config = copy.deepcopy(app.DEFAULTS)
         songs = [app.Song("A – x", "One"), app.Song("B", "Two (Live)"), app.Song("C", "3")]
         for line in ("{n}. {artist} – {title}", "{title} [{artist}]", "{n} {title}: {title}"):
             for limit in (2, 100):
@@ -1791,7 +2214,8 @@ class Songs(unittest.TestCase):
                                      listen(START + 200, "A")), ["A", "A"])
 
     def test_max_songs(self):
-        config = {"format": {"header": "H", "line": "{n} {title}", "max_songs": 1}}
+        config = copy.deepcopy(app.DEFAULTS)
+        config["format"].update(header="H", line="{n} {title}", max_songs=1)
         self.assertEqual(app.build_block(config, [app.Song("x", "A"), app.Song("x", "B")]), "H\n1 A\n…and 1 more")
 
 
